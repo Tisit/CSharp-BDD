@@ -224,12 +224,15 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   (`--mod 2^64` / `2^32` / `max` are free wraparound). `--crt` runs several
   pairwise-coprime moduli and combines them with the Chinese Remainder Theorem
   into the exact count — the lowest-RAM exact mode.
-- **Storage width (`--bits 12|32|64`).** Modular counts are stored in 64-bit
-  (default), 32-bit, or **12-bit packed** slots. Narrower storage cuts per-run
-  RAM proportionally at the cost of proportionally more CRT runs (total work is
-  invariant: it always moves states × answer-bits). `--bits 32` (4 B/state) is
-  what fits n=23 in 16 GB; **`--bits 12` (1.5 B/state, odd moduli near 4096,
-  chunked past the 2.1 B array-element limit) is what fits n=24**. Lock-free
+- **Storage width (`--bits 12|16|32|64`).** Modular counts are stored in 64-bit
+  (default), 32-bit, 16-bit, or **12-bit packed** slots. Narrower storage cuts
+  per-run RAM proportionally but needs proportionally more CRT runs. Total work
+  is *not* invariant: sweep time is roughly per state and independent of width,
+  so narrower storage costs more total time. Use the widest storage that fits.
+  `--bits 32` (4 B/state) is what fits n=23 in 16 GB. `--bits 16` (2 B/state)
+  needs 14.7 GiB at n=24, too much for 16 GB. **`--bits 12` (1.5 B/state, odd
+  moduli near 4096, chunked past the 2.1 B array-element limit) is what fits
+  n=24**; with vectorized pack/unpack it now runs at about 16-bit speed. Lock-free
   parallelism survives sub-byte packing because code-block bases are even-aligned
   and the deferred codec's split guarantees cross-group writes land in different
   blocks — so counters sharing a byte always belong to one worker.
@@ -257,6 +260,21 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   n=22 1.78× and n=24 1.66× (1334 vs 2216 s) on a 4-core N100. Works with
   `--mod` and `--crt`; not yet with `--ladder` or `--crt-part`. Odd n falls back
   to a plain sweep (it needs a staircase cut).
+- **Re-deriving a known term (`--crt-known`).** For n ≤ 27 (OEIS values are
+  built in), every residue is checked against the published a(n) and the
+  campaign stops once the moduli's product exceeds it, with no held-out check
+  runs (~5% fewer runs). This is a fast re-derivation, not an independent
+  computation; use plain `--crt` for that.
+- **Split campaigns (`--crt-part K/N`).** Each of N machines runs its share of
+  one deterministic modulus list (`--crt-runs M` sets the total, `--crt-plan <n>`
+  prints it); `--crt-merge <files>` then combines the part state files and
+  verifies the result against held-out moduli.
+- **Residue ladder (`--ladder [dir]`).** Later CRT runs start mid-grid from an
+  exact row vector rebuilt from earlier runs' dumps on disk, skipping the top
+  rows. It is disk-bandwidth-bound; a planner models the disk speed (measured, or
+  `--ladder-disk R,W`) within `--ladder-gb` of space. Measured: n=20 0.79× of a
+  plain campaign on the desktop; n=22 0.74× and n=23 0.75× (6.16 h) on the N100
+  with NVMe. On a ~0.5 GB/s SATA SSD it gained nothing at n=22.
 - **Crash-safe CRT campaigns (two layers).** *Between* sweeps, each completed
   run's `(modulus, residue)` is appended to `sapcrt_<n>_b<bits>.state`; an
   interrupted campaign resumes it automatically (finished runs never lost).
@@ -299,7 +317,8 @@ Measured against the hash engine (same machine, exact counts):
 | 18 | ~20 min / 3.29 GB  | **33 s** / 0.63 GB  | ~36×  | 5.2×      |
 | 19 | (out of reach)     | **112 s** / 1.69 GB | —     | —         |
 
-And past the exact engine's RAM ceiling, via `--crt` (8 bytes/state per run):
+And past the exact engine's RAM ceiling, via `--crt` (8 bytes/state per run at
+the default width, 1.5 at `--bits 12`):
 
 | n  | mode        | digits | time      | peak RAM |
 |----|-------------|--------|-----------|----------|
@@ -335,11 +354,11 @@ On the 6-core desktop a plain 12-bit n=24 sweep measured 671 s (2026-10-03, befo
 N100 paged noticeably until background services were stopped. The 12-bit packed
 chunked store sidesteps both the RAM wall and the array-element
 limit, making disk-based out-of-core (~300 TB of I/O either engine) unnecessary.
-The ladder beyond this machine, same engine: n=25 ≈ 32 GiB (48–64 GB box),
+Beyond 16 GB, same engine at `--bits 12`: n=25 ≈ 32 GiB (48–64 GB box),
 n=26 ≈ 96 GiB, n=27 ≈ 273 GiB — i.e. the published n=26/27 record hardware
-(terabyte-class in 2013) is now a rentable large-memory VM. CRT peak RAM stays ~flat (each run is 8 bytes/state regardless of the
-answer's size); only the *number* of runs grows (6 coprime moduli here, product
-~2^383). The dense state space is also *smaller* than the hash engine's (n=17:
+(terabyte-class in 2013) is now a rentable large-memory VM. CRT peak RAM per run
+depends only on the state count and the storage width, not on the answer's size;
+only the *number* of runs grows with n. The dense state space is also *smaller* than the hash engine's (n=17:
 4.18 M codes vs 7.19 M live keyed states) — the parenthesis alphabet needs no
 anchor markers. Why so much faster: no hash probing (the perfect-hash lookup is
 two sequential-friendly array reads), no per-state key copies, no dedup pass, no
@@ -348,7 +367,8 @@ n = 1–19 (exact) and n = 20–24 (CRT), plus modular residues at n = 15.
 
 Limits: mate strings are packed in one `ulong`, so **n ≤ 32**; the dense array
 covers all valid states including unreachable ones (accepted by the original
-authors — the slack is small); no out-of-core/checkpoint support (RAM-only).
+authors — the slack is small); RAM-only (no `--ooc`, and `--checkpoint` does not
+apply — `--crt` campaigns have their own crash-safety, above).
 
 ### Memory monitoring
 
@@ -385,8 +405,9 @@ the ratio reported in the paper. **Memory is the ceiling, not time.**
 
 ### Reaching higher n
 
-Because cost triples per step, the largest feasible n is set almost entirely by
-RAM. After the storage rewrite (peak ≈ 1.02 GB at n=17, ~65 bytes/state):
+For the hash engine, because cost triples per step, the largest feasible n is set
+almost entirely by RAM. After the storage rewrite (peak ≈ 1.02 GB at n=17,
+~65 bytes/state):
 
 | RAM    | approx. reachable n |
 |--------|---------------------|
@@ -400,10 +421,10 @@ For reference, the paper reached **n=22** (G₂₂,₂₂, a 107-digit count) us
 
 To push further on the same hardware:
 - **The dense engine (`--dense`/`--crt`) is now the first choice** — ~40× faster
-  and ~5× less RAM than the hash engine, and `--crt` cuts per-run RAM to
-  8 bytes/state. Confirmed on a 6-core / ~8 GB desktop: n=19 exact dense
-  (112 s), **n=20 and n=21 via `--crt`** (~11.5 / ~31 min, 2.6 GB). n=22 is the
-  next realistic probe (~1.5 h, RAM still ~4 GB — CRT keeps it bounded).
+  and ~5× less RAM than the hash engine, and `--crt --bits 12` cuts per-run RAM
+  to 1.5 bytes/state. Confirmed: n=19 exact dense (112 s) and **n=20–23 via
+  `--crt`** on a 6-core / 16 GB desktop, **n=24** via `--crt --bits 12 --mitm`
+  on a 4-core / 16 GB N100 (see the table above). n=25 needs a 48–64 GB machine.
 - **More RAM** is still the highest-leverage change (the 3×/level wall is intrinsic).
 - Run a **single n** (not `--table`) so nothing else is resident.
 - **`--ooc` removes the RAM cap entirely** (spills to disk, hash engine only) at
@@ -413,6 +434,8 @@ To push further on the same hardware:
 
 ## Verification
 
-`--selftest` checks n = 1..8 against the known sequence. Runs here have also
+`--selftest` checks n = 1..8 against the known sequence; combined with `--dense`
+or `--crt` (plus `--bits`, `--mitm`, `--ladder`) it runs those engines instead.
+Larger runs auto-verify against the built-in OEIS values up to n=27. Runs here have also
 been confirmed against the paper's Table 2 for n up to 16 (48- and 55-digit
 values match exactly).
