@@ -250,6 +250,13 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   `--mod 2^32` 244 → **160 s** (1.52×); n=17 exact 8.7 → 7.3 s; n=18 exact
   33 → 26.5 s. The straddling update position keeps the generic path, and all
   modes (limb/64/32/12-bit) revalidate against OEIS.
+- **Meet in the middle (`--mitm`, even n).** Sweeps only the top n/2 rows, then
+  joins the two halves through open-meander pair lists (A005316), using the
+  180° symmetry to count each pair once. The join costs ~7.5% of a plain sweep.
+  Measured per residue (12-bit): n=20 1.56×, n=22 1.80× on the 6-core desktop;
+  n=22 1.78× and n=24 1.66× (1334 vs 2216 s) on a 4-core N100. Works with
+  `--mod` and `--crt`; not yet with `--ladder` or `--crt-part`. Odd n falls back
+  to a plain sweep (it needs a staircase cut).
 - **Crash-safe CRT campaigns (two layers).** *Between* sweeps, each completed
   run's `(modulus, residue)` is appended to `sapcrt_<n>_b<bits>.state`; an
   interrupted campaign resumes it automatically (finished runs never lost).
@@ -279,6 +286,7 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
 dotnet run -c Release -- --dense 18        # exact, dense engine
 dotnet run -c Release -- --crt 20          # exact via modular runs + CRT
 dotnet run -c Release -- --mod 2^64 20     # one residue (for distributed CRT)
+dotnet run -c Release -- --crt --bits 12 --mitm 24   # n=24 in ~11.9 GB
 ```
 
 Measured against the hash engine (same machine, exact counts):
@@ -299,12 +307,17 @@ And past the exact engine's RAM ceiling, via `--crt` (8 bytes/state per run):
 | 21 | dense + CRT | 97     | ~31 min   | 2.63 GB  |
 | 22 | dense + CRT | 107    | ~1 h 48 m | 7.41 GB  |
 | 23 | dense + CRT (`--bits 32`) | 117 | 8.7 h¹ | 11.40 GB |
+| 24 | dense + CRT (`--bits 12 --mitm`) | 128 | 13.3 h² | 11.86 GB |
 
 ¹ 13 CRT runs + 1 verification run (~28 min/sweep post-hoist, product ~2^415)
 on a machine that was also in desktop use; ~6.5 h expected on an idle box.
 
-**n = 20–23 were computed exactly on a 6-core / 16 GB desktop** — all
-match OEIS. For perspective, the original 2012 paper computed n=22 using
+² 36 CRT runs + 2 verification runs (~21 min/sweep, product ~2^430) on a 4-core
+Intel N100 / 16 GB mini PC, 2026-11-02, with background services stopped to
+free RAM.
+
+**n = 20–23 were computed exactly on a 6-core / 16 GB desktop, and n=24 on a
+4-core / 16 GB N100** — all match OEIS. For perspective, the original 2012 paper computed n=22 using
 **217 GB and ~3.3 days on a 1 TB machine**; the dense + CRT engine reproduces
 that 107-digit value in **under 2 hours on 7.4 GB** (7 coprime runs, product
 ~2^447).
@@ -314,11 +327,13 @@ above: 14 sweeps at ~28 min each, 8.7 h wall on a non-idle machine, 11.4 GB
 peak — every intermediate residue and the final 117-digit value match OEIS).
 A lower-RAM alternative is `--crt --bits 12` at n=23: **3.9 GB**/run, ~35 runs,
 est. ~2 h (scaled from the n=24 sweep below, not measured) — light enough to coexist with
-normal desktop use. **n=24** is reachable in-RAM with `--crt --bits 12` (peak 11.34 GB; one
-real sweep measured at 671 s on 2026-10-03, so `--crt-known --bits 12` takes ~36 runs ≈ 6.7 h
-and plain `--crt` ~7.5 h; the full campaign has not been run yet, and it needs an otherwise
-idle machine) —
-the 12-bit packed chunked store sidesteps both the RAM wall and the array-element
+normal desktop use. **n=24 has been computed** with `--crt --bits 12 --mitm` (see table
+above: 38 sweeps, 13.3 h on the N100, 11.86 GB peak; the 128-digit value matches OEIS).
+On the 6-core desktop a plain 12-bit n=24 sweep measured 671 s (2026-10-03, before the
+`--mitm` and later kernel speedups), so the same campaign there should take well under
+7.5 h. It needs an otherwise idle machine: with ~4 GB of other resident memory the
+N100 paged noticeably until background services were stopped. The 12-bit packed
+chunked store sidesteps both the RAM wall and the array-element
 limit, making disk-based out-of-core (~300 TB of I/O either engine) unnecessary.
 The ladder beyond this machine, same engine: n=25 ≈ 32 GiB (48–64 GB box),
 n=26 ≈ 96 GiB, n=27 ≈ 273 GiB — i.e. the published n=26/27 record hardware
@@ -329,7 +344,7 @@ answer's size); only the *number* of runs grows (6 coprime moduli here, product
 anchor markers. Why so much faster: no hash probing (the perfect-hash lookup is
 two sequential-friendly array reads), no per-state key copies, no dedup pass, no
 allocation in the sweep, and lock-free parallelism. Validated against OEIS for
-n = 1–19 (exact) and n = 20–21 (CRT), plus modular residues at n = 15.
+n = 1–19 (exact) and n = 20–24 (CRT), plus modular residues at n = 15.
 
 Limits: mate strings are packed in one `ulong`, so **n ≤ 32**; the dense array
 covers all valid states including unreachable ones (accepted by the original
