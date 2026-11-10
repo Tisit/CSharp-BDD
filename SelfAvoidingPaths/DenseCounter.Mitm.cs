@@ -52,6 +52,42 @@ public sealed partial class DenseCounter
     private static readonly long MitmBatchBytes =
         (long.TryParse(Environment.GetEnvironmentVariable("SAP_MITM_BATCH_KB"), out long kb) ? kb : 2048) * 1024;
 
+    // The pattern classes, occupancy patterns and partner lists depend only on n and k, not on
+    // the modulus, so a CRT campaign builds them once and every later join reuses them. They
+    // stay allocated through the following sweeps, so the cache is capped (SAP_MITM_CACHE_MB,
+    // default 512; 0 disables): n <= 22 keeps every list class (k <= 21: ~0.33 GB at n = 22/24).
+    private static readonly long MitmCacheBytes =
+        (long.TryParse(Environment.GetEnvironmentVariable("SAP_MITM_CACHE_MB"), out long mb) ? mb : 512) << 20;
+    private sealed record MitmClassData(MeanderClass Cls, int[] Pats, int[][]? Lists);
+    private readonly Dictionary<int, MitmClassData> _mitmCache = [];
+    private long _mitmCacheUsed;
+    private readonly object _mitmCacheGate = new();
+
+    /// <summary>Class k's patterns and partner lists, from the cache or freshly built (then cached if within budget).</summary>
+    private MitmClassData MitmClass(int k, bool fly, ParallelOptions opts, Func<int, int[]> halfPatterns, out bool cached)
+    {
+        lock (_mitmCacheGate)
+        {
+            if (_mitmCache.TryGetValue(k, out var hit) && (hit.Lists is not null || fly)) { cached = true; return hit; }
+        }
+        var cls = new MeanderClass(k);
+        int[] pats = halfPatterns(k);
+        int[][]? lists = fly ? null : cls.AllPartners(opts);
+        var data = new MitmClassData(cls, pats, lists);
+        long bytes = 4L * pats.Length + 8L * cls.Count * 3 + (1L << (k + 2));      // pats, Bits/Mini, Rank
+        if (lists is not null) foreach (var l in lists) bytes += 4L * l.Length + 24;
+        lock (_mitmCacheGate)
+        {
+            if (_mitmCacheUsed + bytes <= MitmCacheBytes)
+            {
+                _mitmCache[k] = data;
+                _mitmCacheUsed += bytes;
+            }
+        }
+        cached = false;
+        return data;
+    }
+
     private sealed partial class Engine<TArith, TStore>
     {
         /// <summary>a(n) mod the run's modulus from the middle-row vector in _value (deferred empty).</summary>
@@ -74,17 +110,15 @@ public sealed partial class DenseCounter
             for (int k = 1; k < n; k += 2)
             {
                 long t0 = sw.ElapsedTicks;
-                var cls = new MeanderClass(k);
-                int[] pats = HalfPatterns(n, k);
                 bool fly = MitmForceFly || k > MitmListMaxK;
-                int[][]? lists = fly ? null : cls.AllPartners(_opts);
+                var (cls, pats, lists) = _o.MitmClass(k, fly, _opts, kk => HalfPatterns(n, kk), out bool cached);
                 long tList = sw.ElapsedTicks;
                 (ulong tk, double gatherSec) = fast ? JoinClass<ushort>(cls, pats, lists, m, wrap64)
                                                     : JoinClass<ulong>(cls, pats, lists, m, wrap64);
                 total = AddMod(total, tk, m, wrap64);
                 if (MitmTiming)
                     Console.Error.WriteLine($"mitm k={k,2}: patterns {cls.Count,7:N0} x {pats.Length,9:N0} cols, " +
-                        $"lists {(fly ? "on the fly" : $"{(tList - t0) * 1.0 / Stopwatch.Frequency:F2}s")}, " +
+                        $"lists {(fly ? "on the fly" : cached ? "cached" : $"{(tList - t0) * 1.0 / Stopwatch.Frequency:F2}s")}, " +
                         $"gather {gatherSec:F2}s, total {(sw.ElapsedTicks - t0) * 1.0 / Stopwatch.Frequency:F2}s");
             }
             if (MitmTiming) Console.Error.WriteLine($"mitm join: {sw.Elapsed.TotalSeconds:F2}s");

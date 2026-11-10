@@ -549,6 +549,27 @@ residues at n=20, 19 of 36 at n=24), the remaining runs skip the sweep: load f m
   auto plan (rungs 4, 7, 11; residues needed 6, 10, 16; peak disk ~29.5 GB) 2798.8 s (0.70x).
   Rung builds 23 + 52 + 104 s. The planner predicted 0.62x (0.64 h vs 1.03 h plain; actual
   0.78 h vs 1.11 h), so it is ~0.08 optimistic here and the n=24 model above probably is too.
+- Phase breakdown, n=20 dev, `--rungs 5,10` (2026-11-10, `SAP_MITM_TIMING` + `SAP_LADDER_TIMING`;
+  plain 94.8 s = 27 x (2.9 s sweep + 0.49 s join); laddered 74.5 s): sweeps ~35 s (47%),
+  joins 13.1 s (18%), rung dumps ~10 s (14%: ~1.05 s per full run writing two rungs, ~0.6 s
+  per row-5 run), rung loads 7.4 s (10%: 0.11 s at row 5, 0.53 s at row 10), rung builds 4.4 s
+  (6%), the 2 from-scratch verification sweeps are 6.9 s of the total. A join-only run is
+  1.04 s = 0.53 load + 0.48 join. Inside the join the k=19 class spends 0.17-0.29 s building
+  pair lists (5.0 of 13.5 s over the campaign). The lists are modulus-independent; DONE
+  2026-11-10: the classes, patterns and partner lists are cached in the DenseCounter across
+  a campaign's runs (cap `SAP_MITM_CACHE_MB`, default 512; ~0.33 GB at n=22/24, which stays
+  allocated through the sweeps). n=20 `--rungs 5,10` dev, 2 runs each: joins 11.7 -> 6.2 s,
+  campaign 67.8 -> 63.9 s (0.94x). Verified: selftest (with and without --ladder), n=14 32-bit,
+  n=16 12/16-bit, `SAP_MITM_FLY=1`, cache off, 1 MB cap, n=18 `--cores 1` and ladder.
+- VTune 2026.6 on the test box (N100 Gracemont, 2026-11-10; n=20 `--mitm --ladder --rungs 10`,
+  257 s under the profiler, reports in `vtune/testbox/`). CPU shares: sweep kernels ~70%
+  (UpdateBlockRight12 31%), join ~13% (`MeanderGen::Dfs` 17 s, JoinClass 15 s, GatherRows
+  5 s), ladder ~7% (`RungReader::Eval` 14 s, Garner 3 s). Dfs is the pair-list build
+  (already a Parallel.For, but ~0.66 s wall per run at k=19 on the box); now cached, see above. `RungReader::Eval` retires only 1.3% of slots
+  (64% machine clears) and the loads are ~half CPU, half I/O (12 x 2.17 s wall). Caveats:
+  the box's CPU-time total looks ~2x low (1.2 of 4 cores, while a plain run uses 3.7), and
+  Gracemont shows ~27% machine clears even in the sweep kernel that retires 71% on the dev
+  box, so the box's absolute top-down numbers don't transfer.
 - Not done: the planner's join/load constants are unfitted for mitm (see the n=22 miss);
   `--crt-part`.
 
