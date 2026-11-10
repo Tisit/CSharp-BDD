@@ -98,12 +98,21 @@ public sealed partial class DenseCounter
             public required CancellationTokenSource Cts;
         }
 
-        public ResidueLadder(int n, int bits, long count, LadderOptions opt, int plannedRuns, Action<string>? log)
+        // --mitm: the sweep ends at boundary n/2 and a join follows. A rung AT that
+        // boundary is allowed (and is the valuable one): the middle-row vector needs
+        // only ~47% of a(n)'s bits, so once it is exact the remaining runs skip the
+        // sweep entirely and only load + join.
+        private readonly int _maxRung;
+        private readonly double _joinRows;   // join cost per run, in sweep rows (mitm only)
+
+        public ResidueLadder(int n, int bits, long count, LadderOptions opt, int plannedRuns, Action<string>? log, bool mitm = false)
         {
             _n = n; _bits = bits; _count = count; _log = log; _opt = opt; _runs = plannedRuns;
             _dir = Path.GetFullPath(opt.Dir);
             Directory.CreateDirectory(_dir);
-            _lastBoundary = n - 1;
+            _lastBoundary = mitm ? n / 2 : n - 1;
+            _maxRung = mitm ? n / 2 : n - 2;
+            _joinRows = mitm ? 0.075 * (n - 2) : 0;   // measured: 7.5% of a plain sweep at n=22
             _order = CrtModuli(bits, plannedRuns + 8);
             _budget = opt.BudgetGb ?? new DriveInfo(_dir).AvailableFreeSpace * 0.9 / 1e9;
             foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{n}_b{bits}_*.tmp")) File.Delete(f);
@@ -121,7 +130,7 @@ public sealed partial class DenseCounter
             }
             else if (opt.Rungs is { } r)
             {
-                SetPlan(r.Where(k => k >= 2 && k < _lastBoundary && Required(k) < _runs).Distinct().Order().ToArray());
+                SetPlan(r.Where(k => k >= 2 && k <= _maxRung && Required(k) < _runs).Distinct().Order().ToArray());
                 SavePlan();
                 _log?.Invoke($"ladder: rungs at row {string.Join(", ", _plan!)} (given; residues needed {string.Join(", ", _plan!.Select(k => _req[k]))})");
             }
@@ -172,10 +181,10 @@ public sealed partial class DenseCounter
             // A rung needs a dump from every one of its first req(k) runs: earlier runs
             // must already have dumped it (they have not, before the plan), and this run
             // can still dump only at boundaries it has not passed.
-            var cands = Enumerable.Range(Math.Max(2, boundary), Math.Max(0, _lastBoundary - Math.Max(2, boundary)))
+            var cands = Enumerable.Range(Math.Max(2, boundary), Math.Max(0, _maxRung + 1 - Math.Max(2, boundary)))
                 .Where(k => Required(k) < _runs && Enumerable.Range(0, Math.Min(idx, Required(k))).All(i => File.Exists(ResPath(k, i))))
                 .ToArray();
-            double plain = _runs * (_lastBoundary - 1) * _tRow;
+            double plain = _runs * (_lastBoundary - 1 + _joinRows) * _tRow;
             int[] best = [];
             double bestT = plain, bestPeak = 0;
             void Try(int[] r)
@@ -213,7 +222,7 @@ public sealed partial class DenseCounter
                 if (ready > 1)
                 {
                     int j = req[ready] - 1;
-                    if (prefetched)
+                    if (prefetched && ready < _lastBoundary)
                     {
                         // prepared on one thread during the previous sweep, which it slows down;
                         // the run stalls if preparing took longer than that sweep
@@ -224,7 +233,7 @@ public sealed partial class DenseCounter
                     else t += Math.Max(j * S / _rd, LoadRowsPerDigit * j * _tRow);
                     prefetched = true;
                 }
-                double sweep = (_lastBoundary - ready) * _tRow;
+                double sweep = (_lastBoundary - ready + _joinRows) * _tRow;   // the prefetch also overlaps the join
                 t += sweep;
                 prevSweep = sweep;
                 int files = 0;
@@ -295,7 +304,9 @@ public sealed partial class DenseCounter
             }
             else AddDumps(lr, idx, m, start + 1);
             // the next run's start vector is prepared while this run sweeps
-            if (start > 0 && idx >= 0 && idx + 1 < _runs) StartPrefetch(start, idx + 1);
+            // (not for join-only runs at the mitm boundary: they are too short to hide a
+            // single-threaded prepare, so those load directly on all cores)
+            if (start > 0 && start < _lastBoundary && idx >= 0 && idx + 1 < _runs) StartPrefetch(start, idx + 1);
             if (start == 0 && lr.OnRow is null && lr.DumpRows.Count == 0) return null;
             return lr;
         }

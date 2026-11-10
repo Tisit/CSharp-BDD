@@ -526,6 +526,57 @@ estimates, calibrated on the 671 s n=24 12-bit sweep and ~3.05x per +1 n; not me
   16 GB box (~13 GB assumed), board RAM limit (SMBIOS says 64 GB), the testbox's single SODIMM slot
   (32 GB max, still short of 34 GB).
 
+## Unexploited-properties survey (2026-11-09)
+
+**Ladder + mitm compose, and the rung may sit AT the middle row (prototype, uncommitted).**
+`a(n) = f^T J f` needs only the middle-row vector f, whose largest entry has ~47% of a(n)'s
+bits (`SAP_ROWBITS`: n=14 63/136, n=16 85/181, n=18 110/232). Once f is exact (13 of 25
+residues at n=20, 19 of 36 at n=24), the remaining runs skip the sweep: load f mod m, join.
+- Patch: `ResidueLadder` takes `mitm` (`_lastBoundary = n/2`, rungs allowed up to n/2, join
+  cost in the model); the two "--mitm with --ladder" guards are removed; join-only runs load
+  directly on all cores (the single-thread prefetch made them wait 2.3 s each at n=20).
+- Verified (OEIS): `--selftest --dense --crt --bits 12 --mitm --ladder`, n=14 `--cores 1`,
+  n=16 32-bit, n=18 `--crt-known --rungs 9`, n=18 auto plan, n=18 plain ladder (regression),
+  n=20 with rungs 10 / 5,10 / 4,7,10 / auto.
+- Measured n=20 `--crt --bits 12 --mitm` (dev, 25 + 2 runs): 102.1 s plain mitm; 77.5 s with
+  `--rungs 5,10` (0.76x). A join-only run is 0.72 s load (12 digits) + 0.52 s join against
+  ~4.1 s for a half sweep + join. The 2 verification runs still sweep from scratch.
+- Model for n=24 (rows of sweep time; not measured): today 38 x 12.7 = 483. Rung 9 only
+  (123 GB): ~339 (0.70x). Rungs 6+12: ~318 (0.66x). Rungs 4+8+12: ~304 (0.63x). The middle
+  rung needs 19 files x 8.78 GB = 167 GB, more than either machine has free; n=22 needs 17 GB.
+- Measured n=22 `--crt --bits 12 --mitm` (test box, N100, 2026-11-09/10, all three match
+  OEIS, peak working set ~2.0 GB): plain mitm 3987.8 s; `--rungs 4,8,11` 2857.5 s (0.72x);
+  auto plan (rungs 4, 7, 11; residues needed 6, 10, 16; peak disk ~29.5 GB) 2798.8 s (0.70x).
+  Rung builds 23 + 52 + 104 s. The planner predicted 0.62x (0.64 h vs 1.03 h plain; actual
+  0.78 h vs 1.11 h), so it is ~0.08 optimistic here and the n=24 model above probably is too.
+- Not done: the planner's join/load constants are unfitted for mitm (see the n=22 miss);
+  `--crt-part`.
+
+**8-bit sweeps become sufficient under the middle rung (not built).** f needs ~208 bits at
+n=24 (226 / 245 / 265 at n=25 / 26 / 27); coprime moduli <= 256 supply ~363. Sweep RAM drops to
+1 B/state: n=24 7.9 GB (from 11.9), n=25 22.5 GB (from 33.7). The joins need wider moduli
+(product > a(n)) but only the main array: 8.8 GB at n=24 12-bit, 24.9 GB at n=25. So n=25
+would fit a 32 GB machine, not 16 GB. Cost: ~27 sweeps instead of ~18, and n=25 needs odd-n mitm.
+
+**Odd-n mitm (not built).** Cut before the centre vertex C: with P = rows above the middle
+plus the left part of the middle row, the unprocessed part is rot(P) plus C. The join is the
+meander join over the n-1 direct edges, summed over C's 7 local cases (unused, or two of its
+four edges). It reads value + deferred. Half the updates, so ~1.7x for n=23/25.
+
+**Checked and dead:**
+- Transposition symmetry: only a diagonal or L-shaped cut is invariant under it, and those
+  cross ~2n edges.
+- Quadrant decomposition (four n/2 x n/2 tensors, each halved by a reflection): building
+  them is cheap (~1.5/n of a half sweep) but contracting them costs ~3^(1.5n).
+- Dropping the deferred array: it is the fourth value of the active vertex ("done"), not a
+  buffer. The kinked edge frontier that avoids it has 2.84x the states, against 1.36x.
+- Conditioning on which rows cross a vertical line: halves the live states (parity class)
+  for up to 2^(n/2) times the sweeps.
+- Floating-point top bits: additions only, so the error bound is rigorous, but a b-bit float
+  yields fewer answer bits than a b-bit residue.
+- Diagonalising J (seminormal TL basis): singular at loop weight 0 ([2]_q = 0).
+- Unreachable states at row boundaries: 0.04% at n=18 (0.45% at n=14).
+
 ## Research directions (hypotheses, cheapest evaluation first)
 
 Evaluate every idea at n <= 20 by **state counts and sweep work** before any

@@ -919,7 +919,6 @@ public sealed partial class DenseCounter
         // otherwise stay alive next to a second copy for the whole campaign.
         var dc = counter ?? new DenseCounter(n);
         dc.Mitm |= mitm;
-        if (dc.MitmActive && ladder is not null) throw new ArgumentException("--mitm cannot be combined with --ladder yet");
         BigInteger baseMod = BigInteger.One << storeBits;   // the free-wraparound modulus
 
         // Starting estimate of the answer size. 0.223 digits/vertex covers every
@@ -1000,7 +999,7 @@ public sealed partial class DenseCounter
                 planned = 0;
                 while (p0 < need && planned < all.Count) { ulong am = all[planned++]; p0 *= am == 0 ? baseMod : am; }
             }
-            lad = new ResidueLadder(n, storeBits, dc.StateCount, ladder, planned, log);
+            lad = new ResidueLadder(n, storeBits, dc.StateCount, ladder, planned, log, dc.MitmActive);
         }
 
         // Run one modulus in the chosen storage width; m == 0 -> free wraparound.

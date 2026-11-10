@@ -240,9 +240,9 @@ if (dense && (ooc || checkpointDir is not null || lookahead >= 0))
     Console.Error.WriteLine("--dense/--mod/--crt cannot be combined with --ooc, --checkpoint or --lookahead.");
     return 2;
 }
-if (mitm && (!dense || (!crt && modArg is null) || crtPart is not null || ladderOpt is not null))
+if (mitm && (!dense || (!crt && modArg is null) || crtPart is not null))
 {
-    Console.Error.WriteLine("--mitm needs --mod or --crt (not --crt-part or --ladder).");
+    Console.Error.WriteLine("--mitm needs --mod or --crt (not --crt-part).");
     return 2;
 }
 if (crt && modArg is not null)
