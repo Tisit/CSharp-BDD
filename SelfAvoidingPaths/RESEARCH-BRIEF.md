@@ -726,3 +726,11 @@ parse.py`; `fit.py` replays `Simulate`). Row time 10.8 s.
   `--mitm`, n=18 laddered campaigns in both modes (OEIS match).
 - `DenseCounter.Ladder.cs` has LF line endings in the repository (every other source file is
   CRLF); left as it was.
+- **n=24 recomputed with the refit (2026-11-15, `research/ladder_refit_2026_11_15/n24.py`; 36 + 2 runs,
+  join 1.65 rows, model only).** Test box (row ~100 s, NVMe 2.5 / 2.13 GB/s): plain 13.35 h (measured
+  13.27 h); within its 133 GB budget rung 9 only, 9.35 h (0.70x, 132 GB); within 90 GB rung 5, 10.89 h
+  (0.82x); unlimited disk rungs 4, 7, 11, 8.23 h (0.62x, 254 GB). Dev box (row ~26 s assumed, not
+  measured): plain 3.47 h; on D: (SATA) rung 6, 2.90 h (0.84x, 97 GB); on NVMe at an assumed
+  2.5 / 2.0 GB/s rung 9, 2.43 h (0.70x, 132 GB). The refit moves the ratios by 0.00-0.02; the earlier
+  0.63x needed 254-272 GB, which neither machine has (free on 2026-11-15: dev C: 161 GB, D: 122 GB;
+  test box D: ~148 GB). A middle rung (row 12) is no longer chosen at any budget.
