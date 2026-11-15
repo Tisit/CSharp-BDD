@@ -258,8 +258,13 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   180° symmetry to count each pair once. The join costs ~7.5% of a plain sweep.
   Measured per residue (12-bit): n=20 1.56×, n=22 1.80× on the 6-core desktop;
   n=22 1.78× and n=24 1.66× (1334 vs 2216 s) on a 4-core N100. Works with
-  `--mod` and `--crt`; not yet with `--ladder` or `--crt-part`. Odd n falls back
-  to a plain sweep (it needs a staircase cut).
+  `--mod` and `--crt`; not yet with `--crt-part`. Odd n = 2m+1 uses a straight cut
+  with two vectors: sweep m rows, keep a copy, sweep one more row, and join the two
+  (one extra main array of RAM, no `--ladder`). Measured at 12-bit on the desktop:
+  n=21 one residue 22.4 → 16.1 s, n=19 `--crt` campaign 57.2 → 36.2 s (1.58×).
+- **Adjacent corners (`--mitm --adjacent`, OEIS A271507).** The same middle vector
+  joined with itself (vertical flip, no column reversal) counts NW-to-SW paths.
+  Matches A271507 for n = 2–14 and gives n = 15–20 (n=20: 108 s).
 - **Re-deriving a known term (`--crt-known`).** For n ≤ 27 (OEIS values are
   built in), every residue is checked against the published a(n) and the
   campaign stops once the moduli's product exceeds it, with no held-out check

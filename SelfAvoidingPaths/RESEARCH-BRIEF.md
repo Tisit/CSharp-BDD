@@ -642,3 +642,47 @@ engineering; only then prototype.
   benchmark with a prime modulus (e.g. 4294967291), not 2^32.
 - VTune hardware sampling needs an admin prompt: `vtune_uarch.cmd`.
 - Long runs (multi-minute, multi-GB) are launched by the user, not the agent.
+
+## Leads checked 2026-11-15 (odd-n mitm and `--adjacent` built; rest measured or estimated)
+
+Scripts: `research/leads_2026_11_15/leads.py` (exact small-n checks), `midbits.py` (entry sizes).
+
+- **Odd-n mitm, straight cut (BUILT).** n = 2m+1: a(n) = f_{m+1}^T J rot(f_m). Sweep m rows,
+  `CloneValue()`, sweep one more row, join G from `_value` with H from the copy, over every
+  occupancy pattern (no P/reverse(P) halving, so the join is ~2x the even one). Checked
+  exactly in Python for n = 5..11; engine matches OEIS for n = 3..17 at 12/16/32/64-bit,
+  `SAP_MITM_FLY=1`, `--cores 1`; selftest 40/40.
+  - Measured (dev, 12-bit): n=19 one residue 3.0 -> 2.7 s; n=21 22.4 -> 16.1 s (sweep 10 of
+    19 rows; join 3.9 s, of which 1.7 s is the k=21 partner lists, cached in a campaign).
+    n=19 `--crt` campaign 57.2 -> 36.2 s (1.58x).
+  - Costs one extra main array (n=23 12-bit: +3.1 GB). No checkpoint is written in the last
+    row; `--ladder` with odd n falls back to a plain laddered sweep.
+- **A271507 from the same vector (BUILT, `--mitm --adjacent`).** b(n) = f^T J f with the
+  bottom pattern rot(r) placed on P itself (vertical flip). Matches A271507 for n = 2..14
+  (all widths; OEIS has 14 terms). New, each self-verified by held-out moduli, n = 17, 18
+  also at 32-bit:
+  - b(15) = 209617496245390888123519182185713042119693421592
+  - b(16) = 2087592213243689681322520125348917716613683362238267047
+  - b(17) = 63276924637396580164784018384445954488509436304730533479999132
+  - b(18) = 5837446682231832956480204877504761296371482558037965580728665073408444
+  - b(19) = 1638987966403579562043645273814497920194984958613399822488787733425065213764542
+  - b(20) = 1400560912771580068368175975364312880394900240381505266056887258831188838233809269263437
+  - b/a = 0.9224 (n=14), 0.9216 (15), 0.9194 (20): consistent with the 2^(-1/8) = 0.9170 limit.
+- **A271507 does not speed up A007764.** a = f^T J R f and b = f^T J f (R = column mirror).
+  The mirror sectors f +- Rf give a + b and a - b, but a - b is only ~4 bits shorter than a
+  (n=10: 62 vs 66 bits) and the antisymmetric entries are 1-2 bits shorter than f's, so
+  neither needs fewer residues. b is no cheaper than a (same vector).
+- **Mirror-sector sweep: no memory gain found.** A two-ended row order (vertices paired from
+  both ends inward) gives the same row-boundary vector (checked n = 4..11), and no state is
+  its own mirror for even n. But the mid-row peak with two in-flight edges is 3.98 S against
+  2.00 S for one in-flight edge in the same naive encoding (n=10, 11), so half of it equals
+  the one-ended peak. A gain would need the engine's deferred trick (1.36 S) to work at both
+  ends at once; not shown.
+- **Middle-rung compression by entry size: dead.** Mean entry bits / max bits at the middle
+  row: 0.80 (n=8), 0.84, 0.86, 0.88 (n=14), rising. Under 10% at n=24.
+- **Class-ordered streaming middle rung: estimate only.** From the n=20 phase breakdown a
+  join-only run is 0.53 s load + 0.48 s join; streaming gathered batches would drop the load
+  and the gather, about 0.5 s of 1.04 s per join-only run, ~9% of that campaign. Needs the
+  middle rung on disk, so untestable at n=24 on these machines.
+- **Also dead:** computed row-2 start (2.8x array in RAM), asymmetric join f_{m+j}/f_{m-j}
+  (2j rows per run), partial-class middle rung (tail sweeps repeat), spin basis (~8x states).

@@ -41,7 +41,19 @@ public sealed partial class DenseCounter
     /// <summary>Meet in the middle for even n (modular runs only): sweep the top n/2 rows, then join.</summary>
     public bool Mitm { get; set; }
 
-    private bool MitmActive => Mitm && _rows % 2 == 0;
+    // Odd n = 2m+1 (straight cut, two vectors): sweep m rows, keep a copy g = f_m, sweep one
+    // more row, and join a(n) = sum f_{m+1}(s) * J(s, rot(u)) * g(u) over every occupancy
+    // pattern (the P <-> reverse(P) halving needs both sides to be the same vector).
+    private bool MitmActive => Mitm && _rows >= 2;
+    private bool MitmOdd => MitmActive && _rows % 2 == 1;
+
+    /// <summary>
+    /// With --mitm: count paths between ADJACENT corners (NW to SW, OEIS A271507) instead.
+    /// The vertical flip maps the bottom half onto the top half and SW onto NW without
+    /// reversing the columns, so b(n) = sum f(s) * J(s, u) * f(u) over states of equal
+    /// occupancy: the same middle vector, joined with itself instead of its rotation.
+    /// </summary>
+    public bool Adjacent { get; set; }
 
     // Research hook: SAP_MITM_TIMING=1 prints the join's per-class timing to stderr.
     private static readonly bool MitmTiming = Environment.GetEnvironmentVariable("SAP_MITM_TIMING") == "1";
@@ -99,7 +111,10 @@ public sealed partial class DenseCounter
             bool wrap64 = bits == 64 && _modulus == 0;
             ulong m = wrap64 ? 0 : _modulus != 0 ? _modulus : 1UL << bits;
             bool fast = !wrap64 && m <= 4096 && Avx2.IsSupported
-                && (ulong)Catalan(n / 2) * 4095 < 1UL << 32;     // largest class k = n-1 has Catalan(n/2) patterns
+                && (ulong)Catalan((n + 1) / 2) * 4095 < 1UL << 32;   // the largest class k has Catalan((k+1)/2) patterns
+            bool odd = _o.MitmOdd, adjacent = _o.Adjacent;
+            bool halved = !odd && !adjacent;                     // P < reverse(P) only, doubled at the end
+            TStore hStore = odd ? _mid! : _value;
 
             // The deferred array is empty at a row boundary: release it so the
             // join's scratch (partner lists, column batches) fits in its place.
@@ -107,14 +122,23 @@ public sealed partial class DenseCounter
 
             var sw = Stopwatch.StartNew();
             ulong total = 0;
-            for (int k = 1; k < n; k += 2)
+            for (int k = 1; k <= n; k += 2)
             {
                 long t0 = sw.ElapsedTicks;
                 bool fly = MitmForceFly || k > MitmListMaxK;
-                var (cls, pats, lists) = _o.MitmClass(k, fly, _opts, kk => HalfPatterns(n, kk), out bool cached);
+                var (cls, pats, lists) = _o.MitmClass(k, fly, _opts, kk => Patterns(n, kk, halved), out bool cached);
                 long tList = sw.ElapsedTicks;
-                (ulong tk, double gatherSec) = fast ? JoinClass<ushort>(cls, pats, lists, m, wrap64)
-                                                    : JoinClass<ulong>(cls, pats, lists, m, wrap64);
+                // Adjacent corners: the partner lists hold r with J(s, rot(r)), so the bottom
+                // pattern itself is rot(r), placed on P (not on reverse(P)).
+                ulong[] hMini = cls.Mini;
+                if (adjacent)
+                {
+                    hMini = new ulong[cls.Count];
+                    for (int r = 0; r < cls.Count; r++) hMini[r] = cls.Mini[cls.Rank[RotBits(cls.Bits[r], k)]];
+                }
+                var src = new JoinSource(hStore, hMini, !adjacent);
+                (ulong tk, double gatherSec) = fast ? JoinClass<ushort>(cls, pats, lists, m, wrap64, src)
+                                                    : JoinClass<ulong>(cls, pats, lists, m, wrap64, src);
                 total = AddMod(total, tk, m, wrap64);
                 if (MitmTiming)
                     Console.Error.WriteLine($"mitm k={k,2}: patterns {cls.Count,7:N0} x {pats.Length,9:N0} cols, " +
@@ -122,7 +146,40 @@ public sealed partial class DenseCounter
                         $"gather {gatherSec:F2}s, total {(sw.ElapsedTicks - t0) * 1.0 / Stopwatch.Frequency:F2}s");
             }
             if (MitmTiming) Console.Error.WriteLine($"mitm join: {sw.Elapsed.TotalSeconds:F2}s");
-            return AddMod(total, total, m, wrap64);
+            return halved ? AddMod(total, total, m, wrap64) : total;
+        }
+
+        /// <summary>Where the join's H side comes from: its store, the pattern placed per partner index, and the column mask.</summary>
+        private readonly record struct JoinSource(TStore HStore, ulong[] HMini, bool HReverse);
+
+        /// <summary>The pattern rot(b): positions reversed, parens swapped, the free end kept.</summary>
+        private static int RotBits(int b, int k)
+        {
+            int h = 1, free = -1;
+            for (int i = 0; i < k && free < 0; i++)
+            {
+                if ((b >> i & 1) != 0) h++;
+                else if (--h == 0) free = i;
+            }
+            int r = 0;
+            for (int i = 0; i < k; i++)
+                if (i != free && (b >> i & 1) == 0) r |= 1 << (k - 1 - i);
+            return r;
+        }
+
+        /// <summary>A copy of the value array (odd-n mitm keeps f_m while the sweep goes on to f_{m+1}).</summary>
+        private unsafe TStore CloneValue()
+        {
+            TStore d = _a.Allocate(_o._mc.CodeSize);
+            switch (_value)
+            {
+                case Packed12Store s: Buffer.MemoryCopy(s.Ptr, ((Packed12Store)(object)d).Ptr, s.Bytes, s.Bytes); break;
+                case Native16Store s: Buffer.MemoryCopy(s.Ptr, ((Native16Store)(object)d).Ptr, s.Bytes, s.Bytes); break;
+                case uint[] s: Array.Copy(s, (uint[])(object)d, s.LongLength); break;
+                case ulong[] s: Array.Copy(s, (ulong[])(object)d, s.LongLength); break;
+                default: throw new NotSupportedException();
+            }
+            return d;
         }
 
         private static long Catalan(int j)
@@ -135,15 +192,16 @@ public sealed partial class DenseCounter
         private static ulong AddMod(ulong a, ulong b, ulong m, bool wrap64)
             => wrap64 ? unchecked(a + b) : (ulong)(((UInt128)a + b) % m);
 
-        /// <summary>Occupancy masks over n positions with k bits set and mask &lt; reverse(mask).</summary>
-        private static int[] HalfPatterns(int n, int k)
+        /// <summary>Occupancy masks over n positions with k bits set; half = only mask &lt; reverse(mask).</summary>
+        private static int[] Patterns(int n, int k, bool half)
         {
             var list = new List<int>();
-            int v = (1 << k) - 1;
-            while (v < 1 << n)
+            long v = (1L << k) - 1;
+            while (v < 1L << n)
             {
-                if (v < Reverse(v, n)) list.Add(v);
-                int c = v & -v, r = v + c;            // Gosper's hack: next mask with k bits
+                if (!half || v < Reverse((int)v, n)) list.Add((int)v);
+                if (k == n) break;
+                long c = v & -v, r = v + c;           // Gosper's hack: next mask with k bits
                 v = (((r ^ v) >> 2) / c) | r;
             }
             return [.. list];
@@ -204,7 +262,7 @@ public sealed partial class DenseCounter
         /// parallel, each worker gathering its own L2-sized batch; large classes
         /// share one batch at a time and split its rows.
         /// </summary>
-        private (ulong sum, double gatherSec) JoinClass<TE>(MeanderClass cls, int[] pats, int[][]? lists, ulong m, bool wrap64)
+        private (ulong sum, double gatherSec) JoinClass<TE>(MeanderClass cls, int[] pats, int[][]? lists, ulong m, bool wrap64, JoinSource src)
             where TE : unmanaged
         {
             int rows = cls.Count, threads = _opts.MaxDegreeOfParallelism;
@@ -225,8 +283,8 @@ public sealed partial class DenseCounter
                 Parallel.For(0, batches, _opts, () => new JoinWorker<TE>(cls, cells, width), (b, _, w) =>
                 {
                     long t0 = Stopwatch.GetTimestamp();
-                    int valid = SetMasks(pats, b * width, w.Mp, w.Mr);
-                    GatherRows(cls, 0, rows, width, valid, w.Mp, w.Mr, w.G, w.H);
+                    int valid = SetMasks(pats, b * width, w.Mp, w.Mr, src.HReverse);
+                    GatherRows(cls, src, 0, rows, width, valid, w.Mp, w.Mr, w.G, w.H);
                     w.GatherTicks += Stopwatch.GetTimestamp() - t0;
                     w.Sum = AddMod(w.Sum, EvalRows(0, rows, width, w.G, w.H, lists, w, m, wrap64), m, wrap64);
                     return w;
@@ -238,9 +296,9 @@ public sealed partial class DenseCounter
             for (int b = 0; b < batches; b++)
             {
                 long t0 = Stopwatch.GetTimestamp();
-                int valid = SetMasks(pats, b * width, shared.Mp, shared.Mr);
+                int valid = SetMasks(pats, b * width, shared.Mp, shared.Mr, src.HReverse);
                 Parallel.For(0, rowChunks, _opts, c =>
-                    GatherRows(cls, c * RowChunk, Math.Min(rows, (c + 1) * RowChunk), width, valid, shared.Mp, shared.Mr, shared.G, shared.H));
+                    GatherRows(cls, src, c * RowChunk, Math.Min(rows, (c + 1) * RowChunk), width, valid, shared.Mp, shared.Mr, shared.G, shared.H));
                 gatherTicks += Stopwatch.GetTimestamp() - t0;
                 Parallel.For(0, rowChunks, _opts, () => new JoinWorker<TE>(cls, 0, 0), (c, _, w) =>
                 {
@@ -253,27 +311,31 @@ public sealed partial class DenseCounter
         }
 
         /// <summary>Mate-position masks of the batch's patterns P_j and reverse(P_j); returns the number of real columns.</summary>
-        private int SetMasks(int[] pats, int j0, ulong[] mp, ulong[] mr)
+        private int SetMasks(int[] pats, int j0, ulong[] mp, ulong[] mr, bool hReverse)
         {
             int valid = Math.Min(mp.Length, pats.Length - j0);
-            for (int j = 0; j < valid; j++) { mp[j] = Spread(pats[j0 + j]); mr[j] = Spread(Reverse(pats[j0 + j], _o._n)); }
+            for (int j = 0; j < valid; j++)
+            {
+                mp[j] = Spread(pats[j0 + j]);
+                mr[j] = hReverse ? Spread(Reverse(pats[j0 + j], _o._n)) : mp[j];
+            }
             return valid;
         }
 
         // Rows s0..s1-1 of G (pattern s on P_j) and H (pattern s on reverse(P_j));
         // row stride = width, zero past the last real column.
-        private void GatherRows<TE>(MeanderClass cls, int s0, int s1, int width, int valid, ulong[] mp, ulong[] mr, TE[] g, TE[] h)
+        private void GatherRows<TE>(MeanderClass cls, JoinSource src, int s0, int s1, int width, int valid, ulong[] mp, ulong[] mr, TE[] g, TE[] h)
             where TE : unmanaged
         {
             var mc = _o._mc;
             for (int s = s0; s < s1; s++)
             {
-                ulong mini = cls.Mini[s];
+                ulong mini = cls.Mini[s], hmini = src.HMini[s];
                 long row = (long)s * width;
                 for (int j = 0; j < valid; j++)
                 {
                     g[row + j] = Cell<TE>(_a.Load(_value, mc.Encode(new Mate(Deposit(mini, mp[j])))));
-                    h[row + j] = Cell<TE>(_a.Load(_value, mc.Encode(new Mate(Deposit(mini, mr[j])))));
+                    h[row + j] = Cell<TE>(_a.Load(src.HStore, mc.Encode(new Mate(Deposit(hmini, mr[j])))));
                 }
                 for (int j = valid; j < width; j++) { g[row + j] = default; h[row + j] = default; }
             }

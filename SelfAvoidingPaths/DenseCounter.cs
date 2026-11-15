@@ -919,6 +919,8 @@ public sealed partial class DenseCounter
         // otherwise stay alive next to a second copy for the whole campaign.
         var dc = counter ?? new DenseCounter(n);
         dc.Mitm |= mitm;
+        if (dc.MitmOdd && ladder is not null) dc.Mitm = false;   // rungs + odd-n mitm: not built; plain laddered sweep
+        if (dc.Adjacent && !dc.MitmActive) throw new NotSupportedException("--adjacent needs --mitm");
         BigInteger baseMod = BigInteger.One << storeBits;   // the free-wraparound modulus
 
         // Starting estimate of the answer size. 0.223 digits/vertex covers every
@@ -1173,7 +1175,7 @@ public sealed partial class DenseCounter
             checksPassed = 0;
         }
 
-        if (n >= 2 && !result.IsEven)
+        if (n >= 2 && !result.IsEven && !dc.Adjacent)
             throw new InvalidOperationException("sanity check failed: A007764(n) must be even for n >= 2");
 
         log?.Invoke($"combined {moduli.Count} runs with CRT (product ~2^{(int)BigInteger.Log2(moduli.Aggregate(BigInteger.One, (a, m) => a * (m == 0 ? baseMod : m)))}), verified with {checksNeeded} extra run(s)");
@@ -1453,6 +1455,7 @@ public sealed partial class DenseCounter
         private readonly ParallelOptions _opts;
         private readonly TStore _value;
         private readonly TStore _deferred;
+        private TStore? _mid;                // odd-n mitm: the row-m vector kept for the join
         private readonly int[]? _groups;     // '.'-vs-paren patterns of grouped left positions
         private readonly string? _ckpt;      // per-sweep checkpoint path (null = disabled)
         private readonly ulong _modulus;     // stamped into the checkpoint header
@@ -1520,6 +1523,7 @@ public sealed partial class DenseCounter
         {
             (_value as IDisposable)?.Dispose();
             (_deferred as IDisposable)?.Dispose();
+            (_mid as IDisposable)?.Dispose();
         }
 
         public ulong[] Sweep(Action<int, int>? progress)
@@ -1540,10 +1544,13 @@ public sealed partial class DenseCounter
             bool full = FullSweep || rows < 2;
             // --mitm: stop at the middle row boundary and join (DenseCounter.Mitm.cs).
             bool mitm = _o.MitmActive;
-            int lastRow = mitm ? rows / 2 : full ? rows : rows - 1;
+            bool mitmOdd = _o.MitmOdd;
+            int mid = rows / 2;
+            int lastRow = mitm ? (mitmOdd ? mid + 1 : mid) : full ? rows : rows - 1;
             ulong[] edgeStates = full ? [] : EdgeRowStates(cols);
 
-            int startRow = TryLoadCheckpoint(lastRow);
+            // Odd-n mitm: a checkpoint past row mid would lack the kept copy, so none is used there.
+            int startRow = TryLoadCheckpoint(mitmOdd ? mid : lastRow);
             if (startRow == 0 && _ladder is { StartRow: > 0 } lr && !full)
             {
                 // Residue ladder: the exact row-boundary vector is already known from
@@ -1582,6 +1589,7 @@ public sealed partial class DenseCounter
             int total = (lastRow - first) * (cols - 1), done = (startRow - first) * (cols - 1);
             for (int i = startRow; i < lastRow; i++)
             {
+                if (mitmOdd && i == mid) _mid = CloneValue();
                 long rowStart = Stopwatch.GetTimestamp();
                 for (int j = 0; j < cols - 1; j++)
                 {
@@ -1600,7 +1608,7 @@ public sealed partial class DenseCounter
                     DumpRung(_ladder, i + 1);
                     if (LadderTiming) Console.Error.WriteLine($"ladder dump row {i + 1}: {Stopwatch.GetElapsedTime(t0).TotalSeconds:F2}s");
                 }
-                SaveCheckpoint(i + 1, lastRow);
+                if (!mitmOdd || i + 1 <= mid) SaveCheckpoint(i + 1, lastRow);
                 if (fresh && stopAfter == i + 1)
                     throw new OperationCanceledException($"test stop after row {i + 1}");
             }

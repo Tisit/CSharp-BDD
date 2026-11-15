@@ -125,6 +125,15 @@ bool crt = argList.Remove("--crt");
 bool crtKnown = argList.Remove("--crt-known");
 // --mitm: meet in the middle for even n (--mod/--crt): sweep the top n/2 rows, then join.
 bool mitm = argList.Remove("--mitm");
+// --adjacent (with --mitm): count NW-to-SW paths (OEIS A271507) from the same middle vector.
+bool adjacent = argList.Remove("--adjacent");
+var knownAdjacent = new Dictionary<int, BigInteger>();
+{
+    string[] adj = ["1", "2", "11", "178", "8590", "1246850", "550254085", "741333619848", "3046540983075504",
+        "38141694646516492843", "1453908228148524205711098", "168707605740228097581729005751",
+        "59588304533380500951726150179910606", "64061403305026776755367065417308840021540"];
+    for (int i = 0; i < adj.Length; i++) knownAdjacent[i + 1] = BigInteger.Parse(adj[i]);
+}
 crt |= crtKnown;
 
 // --bits <12|16|32|64>: modular storage width (default 64). Narrower widths cut
@@ -245,6 +254,11 @@ if (mitm && (!dense || (!crt && modArg is null) || crtPart is not null))
     Console.Error.WriteLine("--mitm needs --mod or --crt (not --crt-part).");
     return 2;
 }
+if (adjacent && (!mitm || crtKnown || ladderOpt is not null))
+{
+    Console.Error.WriteLine("--adjacent needs --mitm (and not --crt-known or --ladder).");
+    return 2;
+}
 if (crt && modArg is not null)
 {
     Console.Error.WriteLine("--crt and --mod are mutually exclusive (CRT picks its own moduli).");
@@ -307,7 +321,8 @@ if (args.Length == 0)
     Console.WriteLine("  --ladder-gb <G>        ladder disk budget in GB (default 90% of free space)");
     Console.WriteLine("  --rungs <a,b,..>       ladder rows to use instead of the automatic plan");
     Console.WriteLine("  --ladder-disk <R,W>    ladder disk read,write speed in GB/s (default: measured)");
-    Console.WriteLine("  --mitm                 --mod/--crt, even n: sweep the top half only, then join (meet in the middle)");
+    Console.WriteLine("  --mitm                 --mod/--crt: sweep the top half only, then join (meet in the middle)");
+    Console.WriteLine("  --adjacent             with --mitm: count paths between adjacent corners (A271507) instead");
     Console.WriteLine("  --dense-info <n>       report dense state counts + projected RAM (no run)");
     Console.WriteLine("  --cores <N>            cap worker threads (default: all cores)");
     Console.WriteLine("  --no-pack-keys         disable bit-packed keys (~13% faster, ~9% more RAM)");
@@ -435,7 +450,7 @@ if (args[0] is "--table")
     int max = args.Length > 1 ? int.Parse(args[1]) : 12;
     for (int n = 1; n <= max; n++)
     {
-        if (dense) RunDense(n, known, crt, modArg, cores, storeBits, KnownFor(n), ladderOpt, mitm);
+        if (dense) RunDense(n, adjacent ? knownAdjacent : known, crt, modArg, cores, storeBits, KnownFor(n), ladderOpt, mitm, adjacent);
         else RunOne(n, known, maxRamGb, ooc, oocBudgetGb, oocDir, checkpointDir, checkpointEvery, stopAt, lookahead, compressSpill, cores);
     }
     return 0;
@@ -457,7 +472,7 @@ if (int.TryParse(args[0], out int nn) && nn >= 1)
         Console.WriteLine("Merge all parts' state files on one machine with: sapaths --crt-merge <files...>");
         return 0;
     }
-    if (dense) RunDense(nn, known, crt, modArg, cores, storeBits, crt ? KnownFor(nn) : null, ladderOpt, mitm);
+    if (dense) RunDense(nn, adjacent ? knownAdjacent : known, crt, modArg, cores, storeBits, crt ? KnownFor(nn) : null, ladderOpt, mitm, adjacent);
     else RunOne(nn, known, maxRamGb, ooc, oocBudgetGb, oocDir, checkpointDir, checkpointEvery, stopAt, lookahead, compressSpill, cores);
     return 0;
 }
@@ -469,7 +484,7 @@ static double CurrentRamGb() => Process.GetCurrentProcess().WorkingSet64 / (1024
 
 // Dense (GGCount-style) engine run: exact limbs, one modular run, or CRT.
 static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? mod, int? cores, int storeBits,
-    BigInteger? crtKnownValue = null, LadderOptions? ladder = null, bool mitm = false)
+    BigInteger? crtKnownValue = null, LadderOptions? ladder = null, bool mitm = false, bool adjacent = false)
 {
     var sw = Stopwatch.StartNew();
     var lastPrint = Stopwatch.StartNew();
@@ -490,7 +505,6 @@ static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? 
         return;
     }
 
-    if (mitm && n % 2 != 0) Console.Error.WriteLine($"--mitm: n={n} is odd (needs a staircase cut, not implemented); plain sweep.");
     string mode;
     BigInteger? exact = null;
     ulong residue = 0;
@@ -498,11 +512,12 @@ static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? 
     if (crt)
     {
         mode = crtKnownValue is null ? $"dense+CRT ({storeBits}-bit)" : $"dense+CRT ({storeBits}-bit, checked vs known)";
-        var dc = new DenseCounter(n) { Mitm = mitm };
+        if (mitm) mode += adjacent ? ", mitm, adjacent corners (A271507)" : ", mitm";
+        var dc = new DenseCounter(n) { Mitm = mitm, Adjacent = adjacent };
         (states, deferred) = (dc.StateCount, dc.DeferredCount);
         // Completed runs persist here and are resumed automatically after a
         // crash/stop; the file is deleted when the campaign succeeds.
-        string stateFile = Path.GetFullPath($"sapcrt_{n}_b{storeBits}.state");
+        string stateFile = Path.GetFullPath($"sapcrt_{n}_b{storeBits}{(adjacent ? "_adj" : "")}.state");
         exact = DenseCounter.CountWithCrt(n, cores,
             log: s => Console.Error.WriteLine($"\r  [n={n}] {s}"), progress: Progress,
             storeBits: storeBits, stateFile: stateFile, known: crtKnownValue, ladder: ladder, counter: dc);
@@ -510,8 +525,8 @@ static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? 
     else if (mod is ulong m)
     {
         mode = m == 0 ? $"dense mod 2^{storeBits}" : $"dense mod {m} ({storeBits}-bit)";
-        if (mitm && n % 2 == 0) mode += ", mitm";
-        var dc = new DenseCounter(n) { Mitm = mitm };
+        if (mitm) mode += adjacent ? ", mitm, adjacent corners (A271507)" : ", mitm";
+        var dc = new DenseCounter(n) { Mitm = mitm, Adjacent = adjacent };
         (states, deferred) = (dc.StateCount, dc.DeferredCount);
         residue = storeBits switch
         {
