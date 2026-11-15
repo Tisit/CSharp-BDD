@@ -65,17 +65,20 @@ public sealed partial class DenseCounter
     {
         private const uint Magic = 0x4C_50_41_53;   // "SAPL"
         private const int HeaderBytes = 64;
-        // Cost model in units of one average sweep row, fitted to per-run timings of the
-        // n=22 and n=23 test-box campaigns (N100, 12-bit; reproduces both totals within 1%).
-        // CPU terms are relative to the row time, so they carry across machines; I/O terms
-        // use the measured disk speeds, and each cost is the larger of the two.
+        // Cost model in units of one average sweep row. Refitted 2026-11-15 to per-run timings of
+        // the n=22 --mitm test-box campaigns of 2026-11-09 (N100, 12-bit, row 10.8 s; reproduces
+        // the plain and both laddered totals within 1.6%). The 2026-10-05 fit (0.15, 0.28, 0.06,
+        // 0.18, 0.015/0.22) was ~1.3-1.45x too low by then: the constants are relative to the row
+        // time, so they go stale whenever the sweep kernel gets faster and the ladder's own work
+        // does not, and they differ between machines (dev box, n=20: ~0.14 rows per load digit).
+        // I/O terms use the measured disk speeds, and each cost is the larger of the two.
         private const double RowTimeFactor = 1.05;        // average row / 2nd row (the early rows are sparser)
-        private const double LoadRowsPerDigit = 0.15;     // direct load: whole-array Horner on all cores, per digit
-        private const double PrefetchLoadRows = 0.28;     // loading a prepared start vector (read + store)
-        private const double PrefetchStealRowsPerDigit = 0.06;  // sweep slowdown while the prefetch thread runs
-        private const double DumpRows = 0.18;             // one dump (load + pack + write)
-        private const double BuildRowsPerDigit2 = 0.015, BuildRowsPerDigit = 0.22;   // Garner build: a j^2 + b j
-        private readonly int _n, _bits, _lastBoundary, _runs;
+        private const double LoadRowsPerDigit = 0.21;     // direct load: whole-array Horner on all cores, per digit
+        private const double PrefetchLoadRows = 0.33;     // loading a prepared start vector (read + store)
+        private const double PrefetchStealRowsPerDigit = 0.04;  // sweep slowdown while the prefetch thread runs
+        private const double DumpRows = 0.26;             // one dump (load + pack + write)
+        private const double BuildRowsPerDigit2 = 0.021, BuildRowsPerDigit = 0.32;   // Garner build: a j^2 + b j
+        private readonly int _n, _bits, _lastBoundary, _runs, _checkRuns;
         private readonly long _count;
         private readonly string _dir;
         private readonly double _budget;
@@ -105,14 +108,19 @@ public sealed partial class DenseCounter
         private readonly int _maxRung;
         private readonly double _joinRows;   // join cost per run, in sweep rows (mitm only)
 
-        public ResidueLadder(int n, int bits, long count, LadderOptions opt, int plannedRuns, Action<string>? log, bool mitm = false)
+        public ResidueLadder(int n, int bits, long count, LadderOptions opt, int plannedRuns, Action<string>? log, bool mitm = false,
+            int checkRuns = 0)
         {
             _n = n; _bits = bits; _count = count; _log = log; _opt = opt; _runs = plannedRuns;
+            _checkRuns = checkRuns;   // held-out verification runs: full sweeps from row 1, with or without rungs
             _dir = Path.GetFullPath(opt.Dir);
             Directory.CreateDirectory(_dir);
             _lastBoundary = mitm ? n / 2 : n - 1;
             _maxRung = mitm ? n / 2 : n - 2;
-            _joinRows = mitm ? 0.075 * (n - 2) : 0;   // measured: 7.5% of a plain sweep at n=22
+            // Join per run: 7.5% of a plain sweep at n=22 with the partner lists rebuilt every run
+            // (dev box and test box agree: 1.5 rows). The lists are cached across a campaign up to
+            // k = 21, which leaves ~65% of that (dev box, n=22); n >= 24 still regenerates k = 23.
+            _joinRows = mitm ? (n <= 22 ? 0.048 : 0.075) * (n - 2) : 0;
             _order = CrtModuli(bits, plannedRuns + 8);
             _budget = opt.BudgetGb ?? new DriveInfo(_dir).AvailableFreeSpace * 0.9 / 1e9;
             foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{n}_b{bits}_*.tmp")) File.Delete(f);
@@ -184,7 +192,7 @@ public sealed partial class DenseCounter
             var cands = Enumerable.Range(Math.Max(2, boundary), Math.Max(0, _maxRung + 1 - Math.Max(2, boundary)))
                 .Where(k => Required(k) < _runs && Enumerable.Range(0, Math.Min(idx, Required(k))).All(i => File.Exists(ResPath(k, i))))
                 .ToArray();
-            double plain = _runs * (_lastBoundary - 1 + _joinRows) * _tRow;
+            double plain = (_runs + _checkRuns) * (_lastBoundary - 1 + _joinRows) * _tRow;
             int[] best = [];
             double bestT = plain, bestPeak = 0;
             void Try(int[] r)
@@ -213,7 +221,7 @@ public sealed partial class DenseCounter
         /// <summary>(campaign seconds, peak disk GB) for a fresh campaign with these rungs.</summary>
         private (double seconds, double peakGb) Simulate(int[] rungs)
         {
-            double S = FileGb, t = 0, peak = 0, prevSweep = 0;
+            double S = FileGb, t = _checkRuns * (_lastBoundary - 1 + _joinRows) * _tRow, peak = 0, prevSweep = 0;
             int cores = Environment.ProcessorCount, ready = 1;
             bool prefetched = false;
             var req = rungs.ToDictionary(k => k, Required);

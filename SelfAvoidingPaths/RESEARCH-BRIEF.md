@@ -691,3 +691,38 @@ Scripts: `research/leads_2026_11_15/leads.py` (exact small-n checks), `midbits.p
   middle rung on disk, so untestable at n=24 on these machines.
 - **Also dead:** computed row-2 start (2.8x array in RAM), asymmetric join f_{m+j}/f_{m-j}
   (2j rows per run), partial-class middle rung (tail sweeps repeat), spin basis (~8x states).
+
+## Ladder planner refit for mitm (2026-11-15)
+
+Source: the three n=22 `--crt --bits 12 --mitm` test-box logs of 2026-11-09/10 (`n22ml_base`,
+`n22ml_r4811`, `n22ml_auto`; pre list-cache build). The progress lines carry the campaign
+clock, so per-run rows, dumps and gaps can be read back (`research/ladder_refit_2026_11_15/
+parse.py`; `fit.py` replays `Simulate`). Row time 10.8 s.
+
+| constant (sweep rows) | old | new | measured |
+|---|---:|---:|---|
+| direct load per digit | 0.15 | 0.21 | 10.3 / 22.2 / 25.3 / 33.7 s at 5 / 9 / 11 / 15 digits |
+| prefetched load | 0.28 | 0.33 | 3.4-3.6 s |
+| prefetch steal per digit | 0.06 | 0.04 | rows +1.5 s while the thread runs |
+| dump | 0.18 | 0.26 | 2.7-3.0 s |
+| build a j^2 + b j | 0.015 / 0.22 | 0.021 / 0.32 | 23 / 52 / 67 / 103 s at 5 / 9 / 11 / 15 digits |
+| join (uncached lists) | 1.5 | 1.48 | 15.5-16.4 s; join-only runs 15.5 s |
+
+- **Cause of the 0.62 vs 0.70 miss.** (1) Every ladder cost was 1.3-1.45x higher in row units
+  than the 2026-10-05 fit: the sweep row is faster now (plain n=22 was 14.28 s/row then, the
+  top-half rows are 11.1 s here) while loads, dumps and builds are not. (2) The two
+  verification runs (full sweeps, ~250 s) were in neither total.
+- **Model vs measured with the new constants (uncached join, 2 verification runs):** plain
+  3,967 vs 3,988 s; rungs 4,8,11 2,812 vs 2,858 s (0.709 vs 0.717); auto 4,7,11 2,765 vs
+  2,799 s (0.697 vs 0.702).
+- **Changed in the planner:** the six constants; `checkRuns` (held-out verification sweeps,
+  0 with `--crt-known`) added to both totals; `_joinRows` = 0.048 (n-2) for n <= 22 (lists
+  cached: ~65% of the uncached join on the dev box, 3.6 of 5.5 s at n=22) and 0.075 (n-2) for
+  n >= 24 (k=23 still regenerated per run).
+- **Not measured:** the cached join on the test box (scaled from the dev box); anything at
+  n=24. The constants are a test-box fit: the dev box's n=20 figures give ~0.14 rows per load
+  digit, so on the dev box the model is now somewhat pessimistic.
+- Verified after the change: `--selftest --dense --crt --bits 12 --ladder` with and without
+  `--mitm`, n=18 laddered campaigns in both modes (OEIS match).
+- `DenseCounter.Ladder.cs` has LF line endings in the repository (every other source file is
+  CRLF); left as it was.

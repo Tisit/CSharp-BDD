@@ -1001,7 +1001,8 @@ public sealed partial class DenseCounter
                 planned = 0;
                 while (p0 < need && planned < all.Count) { ulong am = all[planned++]; p0 *= am == 0 ? baseMod : am; }
             }
-            lad = new ResidueLadder(n, storeBits, dc.StateCount, ladder, planned, log, dc.MitmActive);
+            lad = new ResidueLadder(n, storeBits, dc.StateCount, ladder, planned, log, dc.MitmActive,
+                checkRuns: known is null ? Math.Max(1, (24 + storeBits - 1) / storeBits) : 0);
         }
 
         // Run one modulus in the chosen storage width; m == 0 -> free wraparound.
