@@ -7,6 +7,8 @@ The grid is *n × n* **vertices** ((n−1)×(n−1) cells). Terminals are the
 top-left and bottom-right corners. A "path" is a simple path (no vertex
 visited twice) between them.
 
+New to the terminology? See the [glossary](GLOSSARY.md).
+
 ```
 n=2 -> 2      n=5 -> 8512          n=8  -> 789360053252
 n=3 -> 12     n=6 -> 1262816       n=9  -> 3266598486981642
