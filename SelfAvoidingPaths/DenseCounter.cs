@@ -2909,6 +2909,34 @@ public sealed partial class DenseCounter
             for (; i < n; i++) d[i] += c[i];
         }
 
+        // Table forms (state i -> deferred slot t[i]). Kept as static pointer
+        // methods: inlined into the Left*12 callers (which use stackalloc and so
+        // compile straight to FullOpts) the JIT reloaded the pinned `fixed`
+        // pointers from the stack on every iteration.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe void TabNN(ushort* c, ushort* d, uint* t, int n)          // c += d; d = 0
+        {
+            for (int i = 0; i < n; i++) { ushort* dd = d + t[i]; c[i] += *dd; *dd = 0; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe void TabSwap(ushort* c, ushort* cc, ushort* d, uint* t, int n)  // tmp = c; c += cc + d; d = tmp
+        {
+            for (int i = 0; i < n; i++)
+            {
+                ushort* dd = d + t[i];
+                uint vc = c[i];
+                c[i] = (ushort)(vc + cc[i] + *dd);
+                *dd = (ushort)vc;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe void TabEmit(ushort* c, ushort* d, uint* t, int n)        // d[t] += c
+        {
+            for (int i = 0; i < n; i++) d[t[i]] += c[i];
+        }
+
         // encValid: the NN target left exists (else its states are dropped, as in
         // the scalar loop, which only wrote there for nonzero counts that cannot occur).
         // at: absolute deferred offsets in the canonical layout for height H.
@@ -2927,12 +2955,7 @@ public sealed partial class DenseCounter
                 Packed12Simd.Unpack(b, cBase, n, cp);
                 UnpackTops(dTop, H, dp, seg, len);
                 if (_ltaId[H] && ReferenceEquals(at, _lta[H])) IdNN(cp, dp, n);
-                else for (int i = 0; i < n; i++)             // c += d; d = 0 (lazy: < 2m)
-                {
-                    ushort* d = dp + tp[i];
-                    cp[i] += *d;
-                    *d = 0;
-                }
+                else TabNN(cp, dp, tp, n);                   // c += d; d = 0 (lazy: < 2m)
                 Packed12Simd.PackReduce(cp, b, cBase, n, m);
                 PackTops(dTop, dp, seg, len, m);
             }
@@ -2953,13 +2976,7 @@ public sealed partial class DenseCounter
                 else new Span<ushort>(ccp, n).Clear();    // missing partner: its counts are zero
                 UnpackTops(dTop, H, dp, seg, len);
                 if (_ltaId[H] && ReferenceEquals(at, _lta[H])) IdSwap(cp, ccp, dp, n);
-                else for (int i = 0; i < n; i++)             // tmp = c; c += cc; c += d; d = tmp (lazy: < 3m)
-                {
-                    ushort* d = dp + tp[i];
-                    uint vc = cp[i];
-                    cp[i] = (ushort)(vc + ccp[i] + *d);
-                    *d = (ushort)vc;
-                }
+                else TabSwap(cp, ccp, dp, tp, n);            // tmp = c; c += cc; c += d; d = tmp (lazy: < 3m)
                 Packed12Simd.PackReduce(cp, b, cBase, n, m);
                 PackTops(dTop, dp, seg, len, m);
             }
@@ -2979,8 +2996,7 @@ public sealed partial class DenseCounter
                 Packed12Simd.Unpack(b, cBase, n, cp);
                 UnpackTops(dTop, H, dp, seg, len);
                 if (_ltaId[H] && ReferenceEquals(at, _lta[H])) IdEmit(cp, dp, n);
-                else for (int i = 0; i < n; i++)             // lazy: one case per block, each target gains one term (< 2m)
-                    dp[tp[i]] += cp[i];
+                else TabEmit(cp, dp, tp, n);                 // lazy: one case per block, each target gains one term (< 2m)
                 if (dp[LayoutTotal(_o._wc, H)] != 0)
                     throw new InvalidOperationException("left update: no matching ')' in the right half");
                 PackTops(dTop, dp, seg, len, ((Mod12Arith)(object)_a).M);
