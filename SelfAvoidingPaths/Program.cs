@@ -217,7 +217,10 @@ if (ldi >= 0)
         disk = (dr, dw);
         argList.RemoveRange(dki, 2);
     }
-    ladderOpt = new LadderOptions(ldir, lgb, rungs, disk?.r, disk?.w);
+    // --exact-join (with --mitm, even n): the middle rung is always built, then one exact join
+    // ends the campaign (DenseCounter.ExactJoin.cs; prototype, exact vector held in RAM).
+    bool exactJoin = argList.Remove("--exact-join");
+    ladderOpt = new LadderOptions(ldir, lgb, rungs, disk?.r, disk?.w, exactJoin);
     if (!crt || crtPart is not null) { Console.Error.WriteLine("--ladder needs --crt or --crt-known (not --crt-part)."); return 2; }
 }
 
@@ -252,6 +255,11 @@ if (dense && (ooc || checkpointDir is not null || lookahead >= 0))
 if (mitm && (!dense || (!crt && modArg is null) || crtPart is not null))
 {
     Console.Error.WriteLine("--mitm needs --mod or --crt (not --crt-part).");
+    return 2;
+}
+if (argList.Contains("--exact-join") || (ladderOpt is { ExactJoin: true } && !mitm))
+{
+    Console.Error.WriteLine("--exact-join needs --ladder and --mitm.");
     return 2;
 }
 if (adjacent && (!mitm || crtKnown || ladderOpt is not null))
@@ -321,6 +329,7 @@ if (args.Length == 0)
     Console.WriteLine("  --ladder-gb <G>        ladder disk budget in GB (default 90% of free space)");
     Console.WriteLine("  --rungs <a,b,..>       ladder rows to use instead of the automatic plan");
     Console.WriteLine("  --ladder-disk <R,W>    ladder disk read,write speed in GB/s (default: measured)");
+    Console.WriteLine("  --exact-join           with --ladder --mitm (even n): exact middle rung + one exact join ends the campaign");
     Console.WriteLine("  --mitm                 --mod/--crt: sweep the top half only, then join (meet in the middle)");
     Console.WriteLine("  --adjacent             with --mitm: count paths between adjacent corners (A271507) instead");
     Console.WriteLine("  --dense-info <n>       report dense state counts + projected RAM (no run)");

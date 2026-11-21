@@ -12,7 +12,7 @@ namespace SelfAvoidingPaths;
 
 /// <summary>Options for the residue ladder (<c>--ladder</c>). Disk speeds in GB/s; null = measure.</summary>
 public sealed record LadderOptions(string Dir, double? BudgetGb = null, int[]? Rungs = null,
-    double? DiskReadGBps = null, double? DiskWriteGBps = null);
+    double? DiskReadGBps = null, double? DiskWriteGBps = null, bool ExactJoin = false);
 
 /// <summary>
 /// One sweep's view of the residue ladder: where to start (a row boundary whose
@@ -112,6 +112,7 @@ public sealed partial class DenseCounter
             int checkRuns = 0)
         {
             _n = n; _bits = bits; _count = count; _log = log; _opt = opt; _runs = plannedRuns;
+            ExactJoin = opt.ExactJoin && mitm && n % 2 == 0;
             _checkRuns = checkRuns;   // held-out verification runs: full sweeps from row 1, with or without rungs
             _dir = Path.GetFullPath(opt.Dir);
             Directory.CreateDirectory(_dir);
@@ -136,11 +137,14 @@ public sealed partial class DenseCounter
                 _wr = double.Parse(kv["write"], CultureInfo.InvariantCulture);
                 _log?.Invoke($"ladder: resumed plan, rungs at row {string.Join(", ", _plan!)}");
             }
-            else if (opt.Rungs is { } r)
+            else if (opt.Rungs is not null || ExactJoin)
             {
+                // --exact-join: the middle rung is always in the plan (the model does not cover
+                // the exact join yet, so lower rungs come only from --rungs).
+                int[] r = [.. opt.Rungs ?? [], .. ExactJoin ? [_maxRung] : Array.Empty<int>()];
                 SetPlan(r.Where(k => k >= 2 && k <= _maxRung && Required(k) < _runs).Distinct().Order().ToArray());
                 SavePlan();
-                _log?.Invoke($"ladder: rungs at row {string.Join(", ", _plan!)} (given; residues needed {string.Join(", ", _plan!.Select(k => _req[k]))})");
+                _log?.Invoke($"ladder: rungs at row {string.Join(", ", _plan!)} ({(opt.Rungs is null ? "exact join" : "given")}; residues needed {string.Join(", ", _plan!.Select(k => _req[k]))})");
             }
             else _log?.Invoke("ladder: plan follows the first measured row time");
 
@@ -149,6 +153,71 @@ public sealed partial class DenseCounter
                 if (File.Exists(Marker(k, "converting"))) { DeleteRung(k); continue; }
                 if (File.Exists(Marker(k, "ready"))) _ready.Add(k);
             }
+        }
+
+        /// <summary>--exact-join is active: once the middle rung is ready, one exact join ends the campaign.</summary>
+        public bool ExactJoin { get; }
+        public int MiddleRung => _maxRung;
+        public bool IsReady(int k) => _ready.Contains(k);
+
+        /// <summary>The ready rung k as an exact vector in RAM (Horner over its mixed-radix digit files).</summary>
+        internal unsafe DenseCounter.ExactVector LoadExact(int k, ParallelOptions opts)
+        {
+            int j = int.Parse(File.ReadAllText(Marker(k, "ready")).Trim()["digits=".Length..]);
+            var mods = Enumerable.Range(0, j).Select(i => ModVal(_order[i])).ToArray();
+            BigInteger prod = mods.Aggregate(BigInteger.One, (a, b) => a * b);
+            int limbs = (int)(((prod - 1).GetBitLength() + 63) / 64);
+            bool[] shift = mods.Select(x => x == BigInteger.One << 64).ToArray();   // modulus 2^64: shift a limb
+            ulong[] mv = mods.Select(x => x == BigInteger.One << 64 ? 0UL : (ulong)x).ToArray();
+            var ev = new DenseCounter.ExactVector(_count, limbs);
+            var handles = Enumerable.Range(0, j).Select(i => File.OpenHandle(ResPath(k, i), FileMode.Open, FileAccess.Read)).ToArray();
+            long overflow = 0;
+            try
+            {
+                long chunks = (_count + LadderRun.Chunk - 1) / LadderRun.Chunk;
+                Parallel.For(0L, chunks, opts, () => Enumerable.Range(0, j).Select(_ => new ulong[LadderRun.Chunk]).ToArray(), (c, _, buf) =>
+                {
+                    long start = c * LadderRun.Chunk;
+                    int len = (int)Math.Min(LadderRun.Chunk, _count - start);
+                    for (int i = 0; i < j; i++) ReadChunk(handles[i], start, buf[i].AsSpan(0, len));
+                    ulong* p = ev.P + start * limbs;
+                    for (int s = 0; s < len; s++, p += limbs)
+                    {
+                        // f = d_0 + m_0 (d_1 + m_1 (d_2 + ...)): acc = acc * m_t + d_t for t = j-1 .. 0
+                        for (int t = j - 1; t >= 0; t--)
+                        {
+                            ulong carry = buf[t][s];
+                            if (shift[t])
+                            {
+                                if (p[limbs - 1] != 0) Interlocked.Increment(ref overflow);
+                                for (int i = limbs - 1; i > 0; i--) p[i] = p[i - 1];
+                                p[0] = carry;
+                                continue;
+                            }
+                            for (int i = 0; i < limbs; i++)
+                            {
+                                ulong hi = Math.BigMul(p[i], mv[t], out ulong lo);
+                                lo += carry;
+                                if (lo < carry) hi++;
+                                p[i] = lo;
+                                carry = hi;
+                            }
+                            if (carry != 0) Interlocked.Increment(ref overflow);
+                        }
+                    }
+                    return buf;
+                }, _ => { });
+            }
+            finally
+            {
+                foreach (var h in handles) h.Dispose();
+            }
+            if (overflow != 0)
+            {
+                ev.Dispose();
+                throw new InvalidOperationException($"exact rung {k}: {overflow} limb overflows (internal error)");
+            }
+            return ev;
         }
 
         private long FileBytes => HeaderBytes + _count * _bits / 8;

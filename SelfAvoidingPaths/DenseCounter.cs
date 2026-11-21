@@ -1043,6 +1043,34 @@ public sealed partial class DenseCounter
             }
         }
 
+        // --exact-join: once the ladder's middle rung is exact, one exact join gives a(n) and
+        // ends the campaign (DenseCounter.ExactJoin.cs). Every recorded residue came from a
+        // run that joined its own residue vector, so each must equal a(n) mod its modulus.
+        BigInteger? TryExactJoin()
+        {
+            if (lad is not { ExactJoin: true } || !lad.IsReady(lad.MiddleRung)) return null;
+            var opts = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Environment.ProcessorCount };
+            var sw = Stopwatch.StartNew();
+            BigInteger a;
+            using (var f = lad.LoadExact(lad.MiddleRung, opts))
+            {
+                double tLoad = sw.Elapsed.TotalSeconds;
+                a = dc.ExactJoin(f, opts, log);
+                log?.Invoke($"exact join: middle rung loaded in {tLoad:F2}s ({f.Limbs} limbs/state), joined in {sw.Elapsed.TotalSeconds - tLoad:F2}s");
+            }
+            for (int i = 0; i < moduli.Count; i++)
+                if (a % (moduli[i] == 0 ? baseMod : moduli[i]) != residues[i])
+                    throw new InvalidOperationException($"exact join disagrees with the residue of run {i + 1} (modulus {moduli[i]})");
+            if (n >= 2 && !a.IsEven) throw new InvalidOperationException("sanity check failed: A007764(n) must be even for n >= 2");
+            log?.Invoke($"exact join matches all {moduli.Count} recorded residues (~2^{(int)BigInteger.Log2(product)} of checks); no further runs");
+            if (stateFile is not null && File.Exists(stateFile)) File.Delete(stateFile);
+            lad.Cleanup();
+            if (stateFile is not null)
+                foreach (string ck in Directory.EnumerateFiles(ckptDir, $"sapckpt_{n}_b{storeBits}_m*.bin"))
+                    try { File.Delete(ck); } catch (IOException) { }
+            return a;
+        }
+
         if (known is BigInteger kv)
         {
             ulong Expected(ulong m) => (ulong)(kv % (m == 0 ? baseMod : m));
@@ -1059,6 +1087,12 @@ public sealed partial class DenseCounter
                 ulong m = NextModulus();
                 log?.Invoke($"run {moduli.Count + 1}: counting mod {(m == 0 ? $"2^{storeBits}" : m.ToString())} (checked against the known value)");
                 Record(m, CheckedRun(m));
+                if (TryExactJoin() is BigInteger ej)
+                {
+                    if (ej != kv) throw new InvalidOperationException("exact join differs from the known value");
+                    log?.Invoke("exact join equals the known value");
+                    return ej;
+                }
             }
             BigInteger kres = Combine();
             if (kres != kv) throw new InvalidOperationException("CRT combination differs from the known value despite per-residue checks");
@@ -1085,6 +1119,7 @@ public sealed partial class DenseCounter
             ulong m = NextModulus();
             log?.Invoke($"run {moduli.Count + 1}: counting mod {(m == 0 ? $"2^{storeBits}" : m.ToString())}");
             Record(m, RunMod(m));
+            if (TryExactJoin() is BigInteger ej) return ej;
         }
 
         // CRT over the recorded residues, optionally leaving one out (skip < 0 = none).

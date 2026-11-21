@@ -100,6 +100,52 @@ public sealed partial class DenseCounter
         return data;
     }
 
+    // ---- occupancy-pattern helpers (shared by the modular join and the exact join)
+
+    /// <summary>Occupancy masks over n positions with k bits set; half = only mask &lt; reverse(mask).</summary>
+    private static int[] Patterns(int n, int k, bool half)
+    {
+        var list = new List<int>();
+        long v = (1L << k) - 1;
+        while (v < 1L << n)
+        {
+            if (!half || v < Reverse((int)v, n)) list.Add((int)v);
+            if (k == n) break;
+            long c = v & -v, r = v + c;           // Gosper's hack: next mask with k bits
+            v = (((r ^ v) >> 2) / c) | r;
+        }
+        return [.. list];
+    }
+
+    private static int Reverse(int v, int n)
+    {
+        int r = 0;
+        for (int p = 0; p < n; p++) if ((v >> p & 1) != 0) r |= 1 << (n - 1 - p);
+        return r;
+    }
+
+    /// <summary>2-bit field mask of the mate positions in occupancy mask P.</summary>
+    private static ulong Spread(int p)
+    {
+        ulong m = 0;
+        for (int q = 0; q < 32; q++) if ((p >> q & 1) != 0) m |= 3UL << (2 * q);
+        return m;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Deposit(ulong mini, ulong mask)
+    {
+        if (Bmi2.X64.IsSupported) return Bmi2.X64.ParallelBitDeposit(mini, mask);
+        ulong r = 0;
+        for (ulong bb = 1; mask != 0; bb <<= 1)
+        {
+            ulong low = mask & (~mask + 1);
+            if ((mini & bb) != 0) r |= low;
+            mask &= mask - 1;
+        }
+        return r;
+    }
+
     private sealed partial class Engine<TArith, TStore>
     {
         /// <summary>a(n) mod the run's modulus from the middle-row vector in _value (deferred empty).</summary>
@@ -191,50 +237,6 @@ public sealed partial class DenseCounter
 
         private static ulong AddMod(ulong a, ulong b, ulong m, bool wrap64)
             => wrap64 ? unchecked(a + b) : (ulong)(((UInt128)a + b) % m);
-
-        /// <summary>Occupancy masks over n positions with k bits set; half = only mask &lt; reverse(mask).</summary>
-        private static int[] Patterns(int n, int k, bool half)
-        {
-            var list = new List<int>();
-            long v = (1L << k) - 1;
-            while (v < 1L << n)
-            {
-                if (!half || v < Reverse((int)v, n)) list.Add((int)v);
-                if (k == n) break;
-                long c = v & -v, r = v + c;           // Gosper's hack: next mask with k bits
-                v = (((r ^ v) >> 2) / c) | r;
-            }
-            return [.. list];
-        }
-
-        private static int Reverse(int v, int n)
-        {
-            int r = 0;
-            for (int p = 0; p < n; p++) if ((v >> p & 1) != 0) r |= 1 << (n - 1 - p);
-            return r;
-        }
-
-        /// <summary>2-bit field mask of the mate positions in occupancy mask P.</summary>
-        private static ulong Spread(int p)
-        {
-            ulong m = 0;
-            for (int q = 0; q < 32; q++) if ((p >> q & 1) != 0) m |= 3UL << (2 * q);
-            return m;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static ulong Deposit(ulong mini, ulong mask)
-        {
-            if (Bmi2.X64.IsSupported) return Bmi2.X64.ParallelBitDeposit(mini, mask);
-            ulong r = 0;
-            for (ulong bb = 1; mask != 0; bb <<= 1)
-            {
-                ulong low = mask & (~mask + 1);
-                if ((mini & bb) != 0) r |= low;
-                mask &= mask - 1;
-            }
-            return r;
-        }
 
         /// <summary>Column batch width: a multiple of 16 with one gathered batch (H; G is the same size) near targetBytes.</summary>
         private static int BatchWidth(int rows, int cols, int elemBytes, long targetBytes)
