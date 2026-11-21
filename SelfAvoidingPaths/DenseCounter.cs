@@ -1052,12 +1052,32 @@ public sealed partial class DenseCounter
             var opts = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Environment.ProcessorCount };
             var sw = Stopwatch.StartNew();
             BigInteger a;
-            using (var f = lad.LoadExact(lad.MiddleRung, opts))
+            // In RAM while the exact vector fits comfortably; otherwise class-ordered group files
+            // (SAP_EJ_BUCKETS=1 forces them, SAP_EJ_GROUP_MB sets the group size, default 1024).
+            int limbs = lad.ExactLimbs(lad.MiddleRung, out _);
+            long inRam = lad.StateCount * limbs * 8;
+            bool buckets = Environment.GetEnvironmentVariable("SAP_EJ_BUCKETS") == "1"
+                || inRam > 0.4 * GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            if (buckets)
             {
-                double tLoad = sw.Elapsed.TotalSeconds;
-                a = dc.ExactJoin(f, opts, log);
-                log?.Invoke($"exact join: middle rung loaded in {tLoad:F2}s ({f.Limbs} limbs/state), joined in {sw.Elapsed.TotalSeconds - tLoad:F2}s");
+                long needDisk = ExactBucketBytes(lad, lad.MiddleRung);
+                long free = new DriveInfo(lad.Dir).AvailableFreeSpace;
+                if (free < needDisk + (1L << 30))
+                {
+                    log?.Invoke($"exact join: needs ~{needDisk / 1e9:F1} GB free in {lad.Dir}, only {free / 1e9:F1} GB -> continuing with join-only runs");
+                    return null;
+                }
+                long groupMb = long.TryParse(Environment.GetEnvironmentVariable("SAP_EJ_GROUP_MB"), out long gm) && gm > 0 ? gm : 1024;
+                a = dc.ExactJoinBuckets(lad, lad.MiddleRung, Math.Min(groupMb, 8192) << 20, opts, log);
+                log?.Invoke($"exact join (on disk, {limbs} limbs/state): {sw.Elapsed.TotalSeconds:F1}s in total");
             }
+            else
+                using (var f = lad.LoadExact(lad.MiddleRung, opts))
+                {
+                    double tLoad = sw.Elapsed.TotalSeconds;
+                    a = dc.ExactJoin(f, opts, log);
+                    log?.Invoke($"exact join: middle rung loaded in {tLoad:F2}s ({f.Limbs} limbs/state), joined in {sw.Elapsed.TotalSeconds - tLoad:F2}s");
+                }
             for (int i = 0; i < moduli.Count; i++)
                 if (a % (moduli[i] == 0 ? baseMod : moduli[i]) != residues[i])
                     throw new InvalidOperationException($"exact join disagrees with the residue of run {i + 1} (modulus {moduli[i]})");
@@ -1082,6 +1102,11 @@ public sealed partial class DenseCounter
                     residues[i] = CheckedRun(moduli[i]);
                     RewriteState();
                 }
+            if (TryExactJoin() is BigInteger ej0)   // resumed with the middle rung already built
+            {
+                if (ej0 != kv) throw new InvalidOperationException("exact join differs from the known value");
+                return ej0;
+            }
             while (product <= kv)
             {
                 ulong m = NextModulus();
@@ -1114,6 +1139,7 @@ public sealed partial class DenseCounter
             }
         }
 
+        if (TryExactJoin() is BigInteger ejr) return ejr;   // resumed with the middle rung already built
         while (product < need)
         {
             ulong m = NextModulus();

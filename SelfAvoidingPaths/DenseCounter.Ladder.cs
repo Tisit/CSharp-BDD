@@ -160,52 +160,91 @@ public sealed partial class DenseCounter
         public int MiddleRung => _maxRung;
         public bool IsReady(int k) => _ready.Contains(k);
 
+        public long StateCount => _count;
+        public string Dir => _dir;
+
+        /// <summary>Limbs (64-bit) and bytes needed per state for the exact values of ready rung k.</summary>
+        internal int ExactLimbs(int k, out int bytes)
+        {
+            var mods = ExactMods(k);
+            long bits = (mods.Aggregate(BigInteger.One, (a, b) => a * b) - 1).GetBitLength();
+            bytes = (int)((bits + 7) / 8);
+            return (int)((bits + 63) / 64);
+        }
+
+        private BigInteger[] ExactMods(int k)
+        {
+            int j = int.Parse(File.ReadAllText(Marker(k, "ready")).Trim()["digits=".Length..]);
+            return Enumerable.Range(0, j).Select(i => ModVal(_order[i])).ToArray();
+        }
+
         /// <summary>The ready rung k as an exact vector in RAM (Horner over its mixed-radix digit files).</summary>
         internal unsafe DenseCounter.ExactVector LoadExact(int k, ParallelOptions opts)
         {
-            int j = int.Parse(File.ReadAllText(Marker(k, "ready")).Trim()["digits=".Length..]);
-            var mods = Enumerable.Range(0, j).Select(i => ModVal(_order[i])).ToArray();
-            BigInteger prod = mods.Aggregate(BigInteger.One, (a, b) => a * b);
-            int limbs = (int)(((prod - 1).GetBitLength() + 63) / 64);
+            int limbs = ExactLimbs(k, out _);
+            var ev = new DenseCounter.ExactVector(_count, limbs);
+            ExactChunks(k, opts, (start, len, vals) =>
+            {
+                ulong* p = ev.P + start * limbs;
+                for (long i = 0; i < (long)len * limbs; i++) p[i] = vals[i];
+            });
+            return ev;
+        }
+
+        /// <summary>
+        /// Stream the ready rung k in code order as exact values: body(start, len, vals) gets
+        /// states [start, start+len) with ExactLimbs(k) little-endian limbs each in vals
+        /// (thread-local, valid only during the call). Chunks run in parallel.
+        /// </summary>
+        internal unsafe void ExactChunks(int k, ParallelOptions opts, Action<long, int, ulong[]> body)
+        {
+            var mods = ExactMods(k);
+            int j = mods.Length;
+            int limbs = ExactLimbs(k, out _);
             bool[] shift = mods.Select(x => x == BigInteger.One << 64).ToArray();   // modulus 2^64: shift a limb
             ulong[] mv = mods.Select(x => x == BigInteger.One << 64 ? 0UL : (ulong)x).ToArray();
-            var ev = new DenseCounter.ExactVector(_count, limbs);
             var handles = Enumerable.Range(0, j).Select(i => File.OpenHandle(ResPath(k, i), FileMode.Open, FileAccess.Read)).ToArray();
             long overflow = 0;
             try
             {
                 long chunks = (_count + LadderRun.Chunk - 1) / LadderRun.Chunk;
-                Parallel.For(0L, chunks, opts, () => Enumerable.Range(0, j).Select(_ => new ulong[LadderRun.Chunk]).ToArray(), (c, _, buf) =>
+                Parallel.For(0L, chunks, opts, () => (Enumerable.Range(0, j).Select(_ => new ulong[LadderRun.Chunk]).ToArray(), new ulong[(long)LadderRun.Chunk * limbs]), (c, _, st) =>
                 {
+                    var (buf, vals) = st;
                     long start = c * LadderRun.Chunk;
                     int len = (int)Math.Min(LadderRun.Chunk, _count - start);
                     for (int i = 0; i < j; i++) ReadChunk(handles[i], start, buf[i].AsSpan(0, len));
-                    ulong* p = ev.P + start * limbs;
-                    for (int s = 0; s < len; s++, p += limbs)
+                    Array.Clear(vals, 0, len * limbs);
+                    fixed (ulong* v0 = vals)
                     {
-                        // f = d_0 + m_0 (d_1 + m_1 (d_2 + ...)): acc = acc * m_t + d_t for t = j-1 .. 0
-                        for (int t = j - 1; t >= 0; t--)
+                        ulong* p = v0;
+                        for (int s = 0; s < len; s++, p += limbs)
                         {
-                            ulong carry = buf[t][s];
-                            if (shift[t])
+                            // f = d_0 + m_0 (d_1 + m_1 (d_2 + ...)): acc = acc * m_t + d_t for t = j-1 .. 0
+                            for (int t = j - 1; t >= 0; t--)
                             {
-                                if (p[limbs - 1] != 0) Interlocked.Increment(ref overflow);
-                                for (int i = limbs - 1; i > 0; i--) p[i] = p[i - 1];
-                                p[0] = carry;
-                                continue;
+                                ulong carry = buf[t][s];
+                                if (shift[t])
+                                {
+                                    if (p[limbs - 1] != 0) Interlocked.Increment(ref overflow);
+                                    for (int i = limbs - 1; i > 0; i--) p[i] = p[i - 1];
+                                    p[0] = carry;
+                                    continue;
+                                }
+                                for (int i = 0; i < limbs; i++)
+                                {
+                                    ulong hi = Math.BigMul(p[i], mv[t], out ulong lo);
+                                    lo += carry;
+                                    if (lo < carry) hi++;
+                                    p[i] = lo;
+                                    carry = hi;
+                                }
+                                if (carry != 0) Interlocked.Increment(ref overflow);
                             }
-                            for (int i = 0; i < limbs; i++)
-                            {
-                                ulong hi = Math.BigMul(p[i], mv[t], out ulong lo);
-                                lo += carry;
-                                if (lo < carry) hi++;
-                                p[i] = lo;
-                                carry = hi;
-                            }
-                            if (carry != 0) Interlocked.Increment(ref overflow);
                         }
                     }
-                    return buf;
+                    body(start, len, vals);
+                    return st;
                 }, _ => { });
             }
             finally
@@ -213,11 +252,7 @@ public sealed partial class DenseCounter
                 foreach (var h in handles) h.Dispose();
             }
             if (overflow != 0)
-            {
-                ev.Dispose();
                 throw new InvalidOperationException($"exact rung {k}: {overflow} limb overflows (internal error)");
-            }
-            return ev;
         }
 
         private long FileBytes => HeaderBytes + _count * _bits / 8;
