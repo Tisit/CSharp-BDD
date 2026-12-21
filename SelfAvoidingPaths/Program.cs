@@ -147,6 +147,7 @@ if (bti >= 0 && bti + 1 < argList.Count && int.TryParse(argList[bti + 1], out in
     storeBits = bv;
     argList.RemoveRange(bti, 2);
 }
+bool bitsGiven = bti >= 0;
 
 // --crt-part K/N [--crt-runs M]: run only this machine's share of a CRT
 // campaign split over N machines (merge the state files with --crt-merge).
@@ -217,8 +218,8 @@ if (ldi >= 0)
         disk = (dr, dw);
         argList.RemoveRange(dki, 2);
     }
-    // --exact-join (with --mitm, even n): the middle rung is always built, then one exact join
-    // ends the campaign (DenseCounter.ExactJoin.cs; prototype, exact vector held in RAM).
+    // --exact-join (with --mitm, even n): the middle rung is built if it fits the disk budget, then
+    // one exact join ends the campaign, in RAM or through group files (DenseCounter.ExactJoin.cs).
     bool exactJoin = argList.Remove("--exact-join");
     ladderOpt = new LadderOptions(ldir, lgb, rungs, disk?.r, disk?.w, exactJoin);
     if (!crt || crtPart is not null) { Console.Error.WriteLine("--ladder needs --crt or --crt-known (not --crt-part)."); return 2; }
@@ -296,11 +297,59 @@ else if (ri >= 0)
 
 args = argList.ToArray();
 
+// Everything recognized has been removed from argList, so whatever is left must be one
+// command (or n) and its own operands. Anything else is a typo, a repeated option or an
+// option with a missing/bad value: refuse it, since ignoring it could cost hours of the wrong run.
+if (args.Length > 0 && args[0] is not ("--help" or "-h"))
+{
+    string cmd = args[0];
+    int maxOperands = cmd switch
+    {
+        "--selftest" => 0,
+        "--table" or "--meanders" or "--dense-info" or "--crt-plan" => 1,
+        "--crt-merge" => int.MaxValue,
+        _ => 0,   // n
+    };
+    bool isN = int.TryParse(cmd, out int cmdN) && cmdN >= 1;
+    bool isCommand = isN || cmd is "--selftest" or "--table" or "--meanders" or "--dense-info" or "--crt-plan" or "--crt-merge";
+    string? stray = !isCommand ? cmd
+        : args.Skip(1).FirstOrDefault(a => a.StartsWith('-')) ?? args.Skip(1).Skip(maxOperands).FirstOrDefault();
+    if (stray is not null)
+    {
+        Console.Error.WriteLine(stray switch
+        {
+            "--rungs" or "--ladder-gb" or "--ladder-disk" when ladderOpt is null => $"{stray} needs --ladder.",
+            "--maxram" or "--checkpoint" or "--checkpoint-every" or "--stop-at" or "--lookahead" or "--bits" or "--mod"
+                => $"{stray}: missing or invalid value, or given twice.",
+            _ => $"Unrecognized or misplaced argument: {stray}",
+        });
+        Console.Error.WriteLine("Nothing was run. Use --help for the list of options.");
+        return 2;
+    }
+    if (cmd is "--table" or "--meanders" && args.Length > 1 && !(int.TryParse(args[1], out int upTo) && upTo >= 1))
+    {
+        Console.Error.WriteLine($"{cmd}: \"{args[1]}\" is not a positive integer.");
+        return 2;
+    }
+    // Valid options that the chosen command would silently ignore.
+    string? unused =
+        bitsGiven && !crt && modArg is null && cmd is not ("--crt-plan" or "--dense-info" or "--crt-merge") ? "--bits needs --mod or --crt."
+        : crtPart is not null && !isN ? "--crt-part needs a single n."
+        : crtRuns is not null && crtPart is null && cmd != "--crt-plan" ? "--crt-runs needs --crt-part or --crt-plan."
+        : modArg is not null && cmd == "--selftest" ? "--selftest checks exact counts; use --dense or --crt instead of --mod."
+        : null;
+    if (unused is not null)
+    {
+        Console.Error.WriteLine(unused);
+        return 2;
+    }
+}
+
 // Reclaim spill dirs orphaned by earlier interrupted/killed runs (stale > 1h;
 // an active run keeps touching its dir, so it is never swept).
 SweepStaleSpillDirs(System.IO.Path.GetTempPath(), oocDir);
 
-if (args.Length == 0)
+if (args.Length == 0 || args[0] is "--help" or "-h")
 {
     Console.WriteLine("Self-avoiding corner-to-corner rook paths on an n x n grid (OEIS A007764).");
     Console.WriteLine("Frontier-based search (SIMPATH, direct/memory-lean form).\n");
@@ -342,19 +391,21 @@ if (args.Length == 0)
 if (args[0] is "--selftest")
 {
     bool ok = true;
-    foreach (var n in known.Keys.Where(k => k <= 8).OrderBy(k => k))
+    var expected = adjacent ? knownAdjacent : known;
+    foreach (var n in expected.Keys.Where(k => k <= 8).OrderBy(k => k))
     {
         BigInteger got;
         if (dense)
-            got = crt ? DenseCounter.CountWithCrt(n, cores, storeBits: storeBits, ladder: ladderOpt, mitm: mitm)
+            got = crt ? DenseCounter.CountWithCrt(n, cores, storeBits: storeBits, known: KnownFor(n), ladder: ladderOpt,
+                    counter: n == 1 ? null : new DenseCounter(n) { Mitm = mitm, Adjacent = adjacent })
                 : n == 1 ? BigInteger.One
                 : new DenseCounter(n).CountExact(cores);
         else
             got = new FrontierCounter(n).Count();
-        bool pass = got == known[n];
+        bool pass = got == expected[n];
         ok &= pass;
         Console.WriteLine($"n={n,2}  {(pass ? "OK  " : "FAIL")}  {got}");
-        if (!pass) Console.WriteLine($"       expected {known[n]}");
+        if (!pass) Console.WriteLine($"       expected {expected[n]}");
     }
     Console.WriteLine(ok ? "\nAll self-tests passed." : "\nSELF-TEST FAILURE.");
     return ok ? 0 : 1;
@@ -445,7 +496,7 @@ if (args[0] is "--crt-merge")
         Console.WriteLine($"n = {mn}  ({mn}x{mn} grid, merged split CRT campaign)");
         Console.WriteLine($"paths = {value}{check}");
         Console.WriteLine($"digits = {value.ToString().Length}");
-        return 0;
+        return exp is { IsZero: false } && exp != value ? 1 : 0;
     }
     catch (Exception e) when (e is InvalidOperationException or IOException)
     {
@@ -457,12 +508,14 @@ if (args[0] is "--crt-merge")
 if (args[0] is "--table")
 {
     int max = args.Length > 1 ? int.Parse(args[1]) : 12;
+    int worst = 0;
     for (int n = 1; n <= max; n++)
     {
-        if (dense) RunDense(n, adjacent ? knownAdjacent : known, crt, modArg, cores, storeBits, KnownFor(n), ladderOpt, mitm, adjacent);
-        else RunOne(n, known, maxRamGb, ooc, oocBudgetGb, oocDir, checkpointDir, checkpointEvery, stopAt, lookahead, compressSpill, cores);
+        int rc1 = dense ? RunDense(n, adjacent ? knownAdjacent : known, crt, modArg, cores, storeBits, KnownFor(n), ladderOpt, mitm, adjacent)
+            : RunOne(n, known, maxRamGb, ooc, oocBudgetGb, oocDir, checkpointDir, checkpointEvery, stopAt, lookahead, compressSpill, cores);
+        worst = Math.Max(worst, rc1);
     }
-    return 0;
+    return worst;
 }
 
 if (int.TryParse(args[0], out int nn) && nn >= 1)
@@ -481,9 +534,8 @@ if (int.TryParse(args[0], out int nn) && nn >= 1)
         Console.WriteLine("Merge all parts' state files on one machine with: sapaths --crt-merge <files...>");
         return 0;
     }
-    if (dense) RunDense(nn, adjacent ? knownAdjacent : known, crt, modArg, cores, storeBits, crt ? KnownFor(nn) : null, ladderOpt, mitm, adjacent);
-    else RunOne(nn, known, maxRamGb, ooc, oocBudgetGb, oocDir, checkpointDir, checkpointEvery, stopAt, lookahead, compressSpill, cores);
-    return 0;
+    return dense ? RunDense(nn, adjacent ? knownAdjacent : known, crt, modArg, cores, storeBits, crt ? KnownFor(nn) : null, ladderOpt, mitm, adjacent)
+        : RunOne(nn, known, maxRamGb, ooc, oocBudgetGb, oocDir, checkpointDir, checkpointEvery, stopAt, lookahead, compressSpill, cores);
 }
 
 Console.Error.WriteLine($"Unrecognized argument: {args[0]}");
@@ -492,7 +544,8 @@ return 2;
 static double CurrentRamGb() => Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024 * 1024);
 
 // Dense (GGCount-style) engine run: exact limbs, one modular run, or CRT.
-static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? mod, int? cores, int storeBits,
+// Returns the exit code: 1 if the result contradicts the known value.
+static int RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? mod, int? cores, int storeBits,
     BigInteger? crtKnownValue = null, LadderOptions? ladder = null, bool mitm = false, bool adjacent = false)
 {
     var sw = Stopwatch.StartNew();
@@ -511,7 +564,7 @@ static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? 
     if (n == 1)
     {
         Console.WriteLine($"n = 1  (1x1 grid)\npaths = 1  [matches OEIS]\n");
-        return;
+        return 0;
     }
 
     string mode;
@@ -555,12 +608,14 @@ static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? 
     sw.Stop();
     Console.Error.WriteLine();
 
+    int exitCode = 0;
     double peakGb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024.0 * 1024 * 1024);
     Console.WriteLine($"n = {n}  ({n}x{n} grid, {mode})");
     if (exact is BigInteger result)
     {
         string check = known.TryGetValue(n, out var exp)
             ? (exp == result ? "  [matches OEIS]" : "  [MISMATCH vs OEIS!]") : "";
+        if (check.Contains("MISMATCH")) exitCode = 1;
         Console.WriteLine($"paths = {result}{check}");
         Console.WriteLine($"digits = {result.ToString().Length}   dense states = {states:N0} (+{deferred:N0} deferred)   " +
                           $"time = {sw.Elapsed.TotalSeconds:F2}s");
@@ -571,10 +626,12 @@ static void RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? 
         string check = known.TryGetValue(n, out var exp) && mod is ulong mm
             ? ((mm == 0 ? exp % baseMod : exp % mm) == residue ? "  [matches OEIS residue]" : "  [MISMATCH vs OEIS residue!]")
             : "";
+        if (check.Contains("MISMATCH")) exitCode = 1;
         Console.WriteLine($"residue = {residue}{check}");
         Console.WriteLine($"dense states = {states:N0} (+{deferred:N0} deferred)   time = {sw.Elapsed.TotalSeconds:F2}s");
     }
     Console.WriteLine($"peak working set = {peakGb:F2} GB\n");
+    return exitCode;
 }
 
 // Delete out-of-core spill directories left by earlier crashed/killed runs.
@@ -599,7 +656,8 @@ static void SweepStaleSpillDirs(params string?[] roots)
     }
 }
 
-static void RunOne(int n, Dictionary<int, BigInteger> known, double maxRamGb,
+// Hash-engine run. Returns the exit code: 1 if the result contradicts the known value or the RAM cap aborted it.
+static int RunOne(int n, Dictionary<int, BigInteger> known, double maxRamGb,
     bool ooc = false, double oocBudgetGb = 2.0, string? oocDir = null,
     string? checkpointDir = null, double checkpointEvery = 300, int stopAt = -1, int lookahead = -1,
     bool compressSpill = false, int? cores = null)
@@ -660,14 +718,14 @@ static void RunOne(int n, Dictionary<int, BigInteger> known, double maxRamGb,
         Console.WriteLine($"n = {n}  ({n}x{n} grid) — ABORTED");
         Console.WriteLine($"hit RAM cap {maxRamGb:F2} GB at layer {ex.Layer}/{ex.Total} " +
                           $"({ex.States:N0} live states). Try a larger --maxram or smaller n.\n");
-        return;
+        return 1;
     }
     catch (StopRequested ex)
     {
         Console.Error.WriteLine();
         Console.WriteLine($"n = {n}  ({n}x{n} grid) — STOPPED after layer {ex.Layer} " +
                           $"(checkpoint saved). Re-run the same command to resume.\n");
-        return;
+        return 0;
     }
     sw.Stop();
     Console.Error.WriteLine(); // finish the progress line
@@ -689,6 +747,7 @@ static void RunOne(int n, Dictionary<int, BigInteger> known, double maxRamGb,
                       $"bytes/state = {bytesPerState:F0}   (peak WS overall = {peakGb:F2} GB)");
     Console.WriteLine($"allocated total = {allocGb:F1} GB   GC gen0/1/2 = {dg0}/{dg1}/{dg2}");
     Console.WriteLine();
+    return check.Contains("MISMATCH") ? 1 : 0;
 }
 
 sealed class MemoryLimitException(int layer, int total, long states, double ramGb) : Exception
