@@ -80,9 +80,10 @@ public sealed partial class DenseCounter
         private const double PrefetchStealRowsPerDigit = 0.04;  // sweep slowdown while the prefetch thread runs
         private const double DumpRows = 0.26;             // one dump (load + pack + write)
         private const double BuildRowsPerDigit2 = 0.021, BuildRowsPerDigit = 0.32;   // Garner build: a j^2 + b j
-        // --exact-join (fitted 2026-12-21: test box n = 16, 18 and dev box n = 20; n >= 22 not measured).
-        private const double ExactLoadRows = 0.16;        // rung -> exact values, per digit and limb
-        private const double ExactJoinRows = 3.0;         // per (limb x partner addition per state) / (n - 1)
+        // --exact-join (refitted 2026-12-21 for the AVX2 kernel on the test box: whole joins at n = 16, 18
+        // and the kernel alone on n = 24-sized classes; whole joins at n >= 20 not measured).
+        private const double ExactLoadRows = 0.12;        // rung -> exact values, per digit and limb
+        private const double ExactJoinRows = 0.6;         // per (H digit x partner addition per state) / (n - 1)
         private const double ExactJoinBase = 0.5;
         private readonly int _n, _bits, _lastBoundary, _runs, _checkRuns;
         private readonly long _count;
@@ -422,9 +423,10 @@ public sealed partial class DenseCounter
         /// <summary>Seconds of the exact join off a middle rung of <paramref name="digits"/> digits.</summary>
         private double ExactCost(int digits)
         {
-            int limbs = LimbsOf(_order.Take(digits).Select(ModVal), out _);
+            int limbs = LimbsOf(_order.Take(digits).Select(ModVal), out int bits);
+            int hDigits = (bits + 47) / 48;      // about; ExactJoin sizes them exactly
             double read = digits * FileGb / _rd, load = ExactLoadRows * digits * limbs * _tRow;
-            double join = (ExactJoinRows * limbs * PartnersPerState() / (_n - 1) + ExactJoinBase) * _tRow;
+            double join = (ExactJoinRows * hDigits * PartnersPerState() / (_n - 1) + ExactJoinBase) * _tRow;
             return Math.Max(read, load + join);   // groups are read ahead while others are joined
         }
 

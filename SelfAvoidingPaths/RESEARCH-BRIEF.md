@@ -737,6 +737,30 @@ parse.py`; `fit.py` replays `Simulate`). Row time 10.8 s.
   0.63x needed 254-272 GB, which neither machine has (free on 2026-11-15: dev C: 161 GB, D: 122 GB;
   test box D: ~148 GB). A middle rung (row 12) is no longer chosen at any budget.
 
+## Exact join: join-order rung, AVX2 kernel, refitted model (2026-12-21)
+
+This supersedes the disk figures and constants of the next section.
+
+- **Disk.** The sweeps write the middle row in join order (class, occupancy pattern, paren pattern), so
+  the join streams the rung and the regrouped copy is gone: about 167 GB at peak for n=24, not 339 GB.
+- **Kernel.** H is held as digits of 46-53 bits in 64-bit lanes, so partner sums need no carries, and each
+  column batch is packed into a 2 MB buffer. AVX2 alone, striding through the whole group, gave 2.5-2.9x
+  on classes 17-21; packing adds another 1.4x (k=17) to 2.4x (k=21). Kernel alone on the test box, synthetic
+  n=24-sized values, same results old and new:
+
+| class k | rows x columns | scalar | AVX2, packed |
+|---|---|---:|---:|
+| 13 | 429 x 8000 | 0.75 s | 0.36 s |
+| 17 | 4,862 x 500 | 2.74 s | 0.80 s |
+| 19 | 16,796 x 150 | 12.9 s | 2.5 s |
+| 21 | 58,786 x 48 | 56.4 s | 8.6 s |
+
+- **Model.** `ExactCost` = max(disk read, 0.12 rows per digit and limb + join), join = 0.6 D P / (n-1) + 0.5
+  rows with D = digits of H. Exact join, model / measured: n=16 0.3 / 0.19 s, n=18 1.1 / 1.08 s. Whole n=18
+  campaign: 25.1 / 18.7 s (plain `--mitm` measured 29.7 s, so 0.63x).
+- **Not measured above n=18 with this code.** Model only, n=24 on the test box with rungs 4,7,12: 6.6 h
+  (exact join 0.57 h) against 13.35 h for plain mitm.
+
 ## Exact join in the ladder planner (2026-12-21)
 
 `--exact-join` no longer needs `--rungs`: `PlanExact` tries the middle rung with up to three lower
