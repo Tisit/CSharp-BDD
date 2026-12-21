@@ -86,6 +86,7 @@ Net effect at n=17 vs. the original: peak working set **6.4 GB → 1.02 GB**
 ```
 dotnet build -c Release
 dotnet run   -c Release -- <n>          # count for one grid size
+dotnet run   -c Release -- --crt --bits 12 --mitm 12x20   # rectangular grid (dense engine only)
 dotnet run   -c Release -- --table 16   # n = 1..16
 dotnet run   -c Release -- --selftest   # verify vs known A007764 values
 dotnet run   -c Release -- --fast <n>   # faster, but ~2x peak RAM (see below)
@@ -260,6 +261,11 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   `--mod 2^32` 244 → **160 s** (1.52×); n=17 exact 8.7 → 7.3 s; n=18 exact
   33 → 26.5 s. The straddling update position keeps the generic path, and all
   modes (limb/64/32/12-bit) revalidate against OEIS.
+- **Rectangular grids (`RxC` instead of n).** Works with `--dense`, `--mod` and `--crt`, with or
+  without `--mitm`. The shorter side (at most 32) becomes the frontier, so memory depends only on
+  it and time grows linearly with the longer side. Not combined with `--ladder`, `--adjacent`,
+  `--crt-part` or `--crt-known`. `--selftest` with a dense mode checks ten small grids against
+  brute force in both orientations.
 - **Meet in the middle (`--mitm`, even n).** Sweeps only the top n/2 rows, then
   joins the two halves through open-meander pair lists (A005316), using the
   180° symmetry to count each pair once. The join costs ~7.5% of a plain sweep.
@@ -293,16 +299,20 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
 - **Exact join (`--ladder --mitm --exact-join`, even n).** Once the middle row's exact vector is
   known, one multi-limb join gives a(n) itself and ends the campaign: no further runs and no
   held-out verification sweeps. The result is checked against every residue recorded so far.
-  The planner picks the lower rungs (or give them with `--rungs`). If the exact vector would
-  take over 40% of RAM, the join goes through group files on disk. If the plan does not fit
-  `--ladder-gb`, the ordinary ladder runs instead. Measured on the desktop at n=20: 63 s against
-  100 s for plain `--mitm` (0.63×). Not run above n=20; n=24 needs about 340 GB of disk.
+  The planner picks the lower rungs (or give them with `--rungs`). If the plan does not fit
+  `--ladder-gb`, the ordinary ladder runs instead. The sweeps write the middle row in the order
+  the join reads it, so the join streams the rung group by group and needs no second copy.
+  `--ladder-dir2 <dir>` puts part of that rung on a second drive (budgets: `--ladder-gb G,G2`);
+  keep both options when resuming. Measured on the desktop at n=20 (2026-11-21, before the
+  AVX2 kernel): 63 s against 100 s for plain `--mitm` (0.63×). Not run above n=20; n=24 needs
+  about 167 GB of disk in total.
 - **Crash-safe CRT campaigns (two layers).** *Between* sweeps, each completed
-  run's `(modulus, residue)` is appended to `sapcrt_<n>_b<bits>.state`; an
-  interrupted campaign resumes it automatically (finished runs never lost).
+  run's `(modulus, residue)` is appended to `sapcrt_<n>_b<bits>.state` with a CRC; an
+  interrupted campaign resumes it automatically (finished runs never lost). A torn or altered
+  line is dropped and its run repeated; files from older versions still load.
   *Within* a sweep, the engine checkpoints `_value`+`_deferred` at row
   boundaries to `sapckpt_<n>_b<bits>_m<modulus>.bin` (atomic temp-then-rename, so a
-  crash mid-write can't corrupt a good checkpoint), and a restart resumes that
+  crash mid-write can't corrupt a good checkpoint; a checksum catches damage on disk), and a restart resumes that
   sweep from its last checkpointed row. Checkpoints are **rate-limited to one per
   10 minutes** (`SAP_CKPT_EVERY_SEC` overrides): a full dump is ~10 GB at n ≥ 23,
   so writing every row would add ~15–20% sweep time on a SATA SSD and terabytes
@@ -315,7 +325,9 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   bad residue by leave-one-out CRT against independent check samples, re-runs only
   that modulus, and continues. A 5-day total loss becomes a ~1-sweep repair. If it
   can't attribute the inconsistency to a single residue, it still aborts rather
-  than return a wrong answer.
+  than return a wrong answer. With `--exact-join`, a recorded residue that disagrees with the
+  join is re-run from scratch; if the re-run disagrees too, the join is dropped and the
+  campaign continues with ordinary runs.
 - **Self-verifying result.** The answer-size estimate only *starts* the campaign
   (0.223 digits/vertex — tighter than the old 0.25, saving runs); after CRT
   reconstruction, extra runs with fresh moduli (≥ ~24 bits' worth) must reproduce
@@ -330,6 +342,7 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
 | [DenseCounter.Engine.cs](DenseCounter.Engine.cs) | the sweep: rows, checkpoints, scheduling, generic update |
 | [DenseCounter.Engine.Right.cs](DenseCounter.Engine.Right.cs), [DenseCounter.Engine.Left.cs](DenseCounter.Engine.Left.cs) | specialized updates |
 | [DenseCounter.Crt.cs](DenseCounter.Crt.cs) | CRT campaigns, split campaigns and merge |
+| [CrtStateFile.cs](CrtStateFile.cs) | checksummed state files and checkpoint streams |
 | [DenseCounter.Mitm.cs](DenseCounter.Mitm.cs), [DenseCounter.Ladder.cs](DenseCounter.Ladder.cs), [DenseCounter.ExactJoin.cs](DenseCounter.ExactJoin.cs) | meet in the middle, residue ladder, exact join |
 
 ```

@@ -301,7 +301,7 @@ public sealed partial class DenseCounter
                 if (j == _order.Count) return int.MaxValue;   // needs more residues than the campaign has
                 p *= ModVal(_order[j++]);
             }
-            return j + 1;
+            return Math.Max(j, 1) + 1;   // at least one digit, plus the check residue
         }
         private string ResPath(int k, int idx) => Path.Combine(k == _maxRung && idx < _split ? _dir2! : _dir, $"sapladder_{_n}_b{_bits}_r{k}_i{idx}.res");
         private string PrePath(int k, int idx) => Path.Combine(_dir, $"sapladder_{_n}_b{_bits}_r{k}_p{idx}.pre");

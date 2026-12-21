@@ -111,6 +111,7 @@ Sources: [README.md](README.md), [ALGORITHM-pseudocode.md](ALGORITHM-pseudocode.
 | **Adjacent corners (`--adjacent`)** | Joins the middle vector with itself by vertical flip. Counts NW→SW paths (A271507). |
 | **Residue ladder (`--ladder [dir]`)** | Later CRT runs start mid-grid from an exact row vector rebuilt from earlier runs' on-disk dumps. |
 | **Rung** | A row k at which residues are dumped and then reconstructed into an exact vector. Up to 3 rungs. |
+| **Join order** | Order of the middle rung's files with `--exact-join`: by class, then occupancy pattern, then paren pattern, so the join reads them front to back. |
 | **req(k)** | Number of moduli whose product exceeds 2^(0.78·n·(k−1)+2), plus one check. Residues needed to rebuild rung k. |
 | **Planner** | Chooses rung rows by a time model of CPU and disk (`--ladder-disk R,W`, `--ladder-gb`). |
 | **Prefetch (ladder)** | A background thread prepares the next run's start vector while the current run sweeps. |

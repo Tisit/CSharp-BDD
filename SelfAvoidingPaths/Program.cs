@@ -330,7 +330,22 @@ if (args.Length > 0 && args[0] is not ("--help" or "-h"))
         "--crt-merge" => int.MaxValue,
         _ => 0,   // n
     };
-    bool isN = int.TryParse(cmd, out int cmdN) && cmdN >= 1;
+    if (ParseGrid(cmd) is (int gr, int gc))
+    {
+        if (gr == gc) args[0] = cmd = $"{gr}";
+        else
+        {
+            string? bad = !dense ? "a rectangular grid needs --dense, --mod or --crt."
+                : ladderOpt is not null ? "--ladder supports square grids only."
+                : adjacent ? "--adjacent supports square grids only."
+                : crtPart is not null ? "--crt-part supports square grids only."
+                : crtKnown ? "--crt-known: no known values for rectangular grids."
+                : Math.Min(gr, gc) > 32 || Math.Max(gr, gc) > 65535 ? "the shorter side is limited to 32, the longer to 65535."
+                : null;
+            if (bad is not null) { Console.Error.WriteLine($"{cmd}: {bad}"); return 2; }
+        }
+    }
+    bool isN = int.TryParse(cmd, out int cmdN) && cmdN >= 1 || ParseGrid(cmd) is not null;
     bool isCommand = isN || cmd is "--selftest" or "--table" or "--meanders" or "--dense-info" or "--crt-plan" or "--crt-merge";
     string? stray = !isCommand ? cmd
         : args.Skip(1).FirstOrDefault(a => a.StartsWith('-')) ?? args.Skip(1).Skip(maxOperands).FirstOrDefault();
@@ -375,6 +390,7 @@ if (args.Length == 0 || args[0] is "--help" or "-h")
     Console.WriteLine("Frontier-based search (SIMPATH, direct/memory-lean form).\n");
     Console.WriteLine("Usage:");
     Console.WriteLine("  sapaths <n>            count paths on the n x n grid");
+    Console.WriteLine("  sapaths <R>x<C>        count paths on the R x C grid (with --dense, --mod or --crt)");
     Console.WriteLine("  sapaths --table <max>  count for n = 1..max");
     Console.WriteLine("  sapaths --selftest     verify against known A007764 values");
     Console.WriteLine("\nOptions:");
@@ -427,6 +443,19 @@ if (args[0] is "--selftest")
         ok &= pass;
         Console.WriteLine($"n={n,2}  {(pass ? "OK  " : "FAIL")}  {got}");
         if (!pass) Console.WriteLine($"       expected {expected[n]}");
+    }
+    if (dense && !adjacent)
+    {
+        // Rectangular grids, against brute-force enumeration, with either side as the frontier.
+        foreach (var (r, c, want) in new[] { (2, 3, 4), (2, 7, 64), (3, 4, 38), (3, 8, 4522), (3, 11, 162899),
+                     (4, 5, 976), (4, 6, 5382), (4, 7, 29739), (5, 6, 79384), (5, 7, 752061) })
+            foreach (var (rows, cols) in new[] { (r, c), (c, r) })
+            {
+                var dc = new DenseCounter(rows, cols) { Mitm = mitm };
+                BigInteger got = crt ? DenseCounter.CountWithCrt(cols, cores, storeBits: storeBits, counter: dc) : dc.CountExact(cores);
+                ok &= got == want;
+                Console.WriteLine($"{rows}x{cols}  {(got == want ? "OK  " : "FAIL")}  {got}");
+            }
     }
     Console.WriteLine(ok ? "\nAll self-tests passed." : "\nSELF-TEST FAILURE.");
     return ok ? 0 : 1;
@@ -559,16 +588,30 @@ if (int.TryParse(args[0], out int nn) && nn >= 1)
         : RunOne(nn, known, maxRamGb, ooc, oocBudgetGb, oocDir, checkpointDir, checkpointEvery, stopAt, lookahead, compressSpill, cores);
 }
 
+if (ParseGrid(args[0]) is (int gridR, int gridC))
+    return RunDense(Math.Min(gridR, gridC), [], crt, modArg, cores, storeBits, mitm: mitm, longSide: Math.Max(gridR, gridC), label: args[0]);
+
 Console.Error.WriteLine($"Unrecognized argument: {args[0]}");
 return 2;
+
+// "RxC" with both sides >= 1, else null.
+static (int, int)? ParseGrid(string s)
+    => s.Split('x') is [var a, var b] && int.TryParse(a, System.Globalization.NumberStyles.None, null, out int r)
+       && int.TryParse(b, System.Globalization.NumberStyles.None, null, out int c) && r >= 1 && c >= 1 ? (r, c) : null;
 
 static double CurrentRamGb() => Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024 * 1024);
 
 // Dense (GGCount-style) engine run: exact limbs, one modular run, or CRT.
 // Returns the exit code: 1 if the result contradicts the known value.
 static int RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? mod, int? cores, int storeBits,
-    BigInteger? crtKnownValue = null, LadderOptions? ladder = null, bool mitm = false, bool adjacent = false)
+    BigInteger? crtKnownValue = null, LadderOptions? ladder = null, bool mitm = false, bool adjacent = false,
+    int longSide = 0, string? label = null)
 {
+    // n is the frontier width: for a rectangular grid (label "RxC") its shorter side, with longSide rows.
+    int rows = label is null ? n : longSide;
+    string tag = label is null ? $"{n}" : $"{rows}x{n}";
+    string title = label is null ? $"n = {n}  ({n}x{n} grid" : $"grid = {label}  (";
+    label ??= $"n={n}";
     var sw = Stopwatch.StartNew();
     var lastPrint = Stopwatch.StartNew();
 
@@ -577,14 +620,14 @@ static int RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? m
         if (lastPrint.ElapsedMilliseconds >= 250 || done == total)
         {
             lastPrint.Restart();
-            Console.Error.Write($"\r  [n={n}] update {done,5}/{total}  RAM={CurrentRamGb(),6:F2} GB  " +
+            Console.Error.Write($"\r  [{label}] update {done,5}/{total}  RAM={CurrentRamGb(),6:F2} GB  " +
                                 $"t={sw.Elapsed.TotalSeconds,6:F1}s   ");
         }
     }
 
     if (n == 1)
     {
-        Console.WriteLine($"n = 1  (1x1 grid)\npaths = 1  [matches OEIS]\n");
+        Console.WriteLine(rows == 1 ? "n = 1  (1x1 grid)\npaths = 1  [matches OEIS]\n" : $"grid = {label}\npaths = 1\n");
         return 0;
     }
 
@@ -596,20 +639,20 @@ static int RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? m
     {
         mode = crtKnownValue is null ? $"dense+CRT ({storeBits}-bit)" : $"dense+CRT ({storeBits}-bit, checked vs known)";
         if (mitm) mode += adjacent ? ", mitm, adjacent corners (A271507)" : ", mitm";
-        var dc = new DenseCounter(n) { Mitm = mitm, Adjacent = adjacent };
+        var dc = new DenseCounter(rows, n) { Mitm = mitm, Adjacent = adjacent };
         (states, deferred) = (dc.StateCount, dc.DeferredCount);
         // Completed runs persist here and are resumed automatically after a
         // crash/stop; the file is deleted when the campaign succeeds.
-        string stateFile = Path.GetFullPath($"sapcrt_{n}_b{storeBits}{(adjacent ? "_adj" : "")}.state");
+        string stateFile = Path.GetFullPath($"sapcrt_{tag}_b{storeBits}{(adjacent ? "_adj" : "")}.state");
         exact = DenseCounter.CountWithCrt(n, cores,
-            log: s => Console.Error.WriteLine($"\r  [n={n}] {s}"), progress: Progress,
+            log: s => Console.Error.WriteLine($"\r  [{label}] {s}"), progress: Progress,
             storeBits: storeBits, stateFile: stateFile, known: crtKnownValue, ladder: ladder, counter: dc);
     }
     else if (mod is ulong m)
     {
         mode = m == 0 ? $"dense mod 2^{storeBits}" : $"dense mod {m} ({storeBits}-bit)";
         if (mitm) mode += adjacent ? ", mitm, adjacent corners (A271507)" : ", mitm";
-        var dc = new DenseCounter(n) { Mitm = mitm, Adjacent = adjacent };
+        var dc = new DenseCounter(rows, n) { Mitm = mitm, Adjacent = adjacent };
         (states, deferred) = (dc.StateCount, dc.DeferredCount);
         residue = storeBits switch
         {
@@ -622,7 +665,7 @@ static int RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? m
     else
     {
         mode = "dense exact";
-        var dc = new DenseCounter(n);
+        var dc = new DenseCounter(rows, n);
         (states, deferred) = (dc.StateCount, dc.DeferredCount);
         exact = dc.CountExact(cores, Progress);
     }
@@ -631,7 +674,7 @@ static int RunDense(int n, Dictionary<int, BigInteger> known, bool crt, ulong? m
 
     int exitCode = 0;
     double peakGb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024.0 * 1024 * 1024);
-    Console.WriteLine($"n = {n}  ({n}x{n} grid, {mode})");
+    Console.WriteLine($"{title}{(label.StartsWith("n=") ? ", " : "")}{mode})");
     if (exact is BigInteger result)
     {
         string check = known.TryGetValue(n, out var exp)

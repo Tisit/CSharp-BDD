@@ -38,10 +38,10 @@ namespace SelfAvoidingPaths;
 
 public sealed partial class DenseCounter
 {
-    /// <summary>Meet in the middle for even n (modular runs only): sweep the top n/2 rows, then join.</summary>
+    /// <summary>Meet in the middle (modular runs only): sweep the top half of the rows, then join.</summary>
     public bool Mitm { get; set; }
 
-    // Odd n = 2m+1 (straight cut, two vectors): sweep m rows, keep a copy g = f_m, sweep one
+    // Odd row count 2m+1 (straight cut, two vectors): sweep m rows, keep a copy g = f_m, sweep one
     // more row, and join a(n) = sum f_{m+1}(s) * J(s, rot(u)) * g(u) over every occupancy
     // pattern (the P <-> reverse(P) halving needs both sides to be the same vector).
     private bool MitmActive => Mitm && _rows >= 2;
@@ -151,7 +151,7 @@ public sealed partial class DenseCounter
         /// <summary>a(n) mod the run's modulus from the middle-row vector in _value (deferred empty).</summary>
         private ulong MitmJoin()
         {
-            int n = _o._n;
+            int n = _o._cols;
             int bits = _value switch { Packed12Store => 12, Native16Store => 16, uint[] => 32, _ => 64 };
             if (!_a.Scalar) throw new NotSupportedException("--mitm needs a modular run");
             bool wrap64 = bits == 64 && _modulus == 0;
@@ -159,7 +159,7 @@ public sealed partial class DenseCounter
             bool fast = !wrap64 && m <= 4096 && Avx2.IsSupported
                 && (ulong)Catalan((n + 1) / 2) * 4095 < 1UL << 32;   // the largest class k has Catalan((k+1)/2) patterns
             bool odd = _o.MitmOdd, adjacent = _o.Adjacent;
-            bool halved = !odd && !adjacent;                     // P < reverse(P) only, doubled at the end
+            bool halved = !odd && !adjacent && n % 2 == 0;       // P < reverse(P) only, doubled at the end (odd width has palindromes)
             TStore hStore = odd ? _mid! : _value;
 
             // The deferred array is empty at a row boundary: release it so the
@@ -319,7 +319,7 @@ public sealed partial class DenseCounter
             for (int j = 0; j < valid; j++)
             {
                 mp[j] = Spread(pats[j0 + j]);
-                mr[j] = hReverse ? Spread(Reverse(pats[j0 + j], _o._n)) : mp[j];
+                mr[j] = hReverse ? Spread(Reverse(pats[j0 + j], _o._cols)) : mp[j];
             }
             return valid;
         }

@@ -194,7 +194,7 @@ public sealed partial class DenseCounter
     {
         int threads = opts.MaxDegreeOfParallelism > 0 ? opts.MaxDegreeOfParallelism : Environment.ProcessorCount;
         bool fly = MitmForceFly || gr.K > MitmListMaxK;
-        var (cls, _, lists) = MitmClass(gr.K, fly, opts, kk => Patterns(_n, kk, true), out _);
+        var (cls, _, lists) = MitmClass(gr.K, fly, opts, kk => Patterns(_cols, kk, true), out _);
         int rows = gr.Rows, cols = gr.Cols;
         // Column batch: its H rows are packed into a buffer of about ExactBatchBytes, so the partner
         // sums (random rows) stay in cache instead of striding through the whole group. At least 4

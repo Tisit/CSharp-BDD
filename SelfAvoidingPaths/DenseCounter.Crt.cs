@@ -39,11 +39,15 @@ public sealed partial class DenseCounter
     {
         if (n == 1) return BigInteger.One;
         if (storeBits is not (12 or 16 or 32 or 64)) throw new ArgumentOutOfRangeException(nameof(storeBits));
-        if (counter is not null && counter._n != n) throw new ArgumentException("counter is for a different n", nameof(counter));
+        if (counter is not null && counter._cols != n) throw new ArgumentException("counter is for a different n", nameof(counter));
         // Reuse the caller's counter: its codecs (~0.5 GiB committed at n=24) would
         // otherwise stay alive next to a second copy for the whole campaign.
         var dc = counter ?? new DenseCounter(n);
         dc.Mitm |= mitm;
+        bool square = dc._rows == dc._cols;                 // a rectangular grid comes in through counter, with n = its cols
+        double area = (double)dc._rows * dc._cols;
+        string tag = dc.Tag;
+        if (!square && (ladder is not null || dc.Adjacent)) throw new NotSupportedException("--ladder and --adjacent: square grids only");
         if (dc.MitmOdd && ladder is not null) dc.Mitm = false;   // rungs + odd-n mitm: not built; plain laddered sweep
         if (dc.Adjacent && !dc.MitmActive) throw new NotSupportedException("--adjacent needs --mitm");
         BigInteger baseMod = BigInteger.One << storeBits;   // the free-wraparound modulus
@@ -52,7 +56,7 @@ public sealed partial class DenseCounter
         // known term (empirical slope ~0.217 at n=23) with a slim margin; the
         // verification loop below makes an undershoot harmless, so this can be
         // much tighter than the limb engine's 0.25 bound (fewer runs).
-        double estBits = 0.223 * n * n * 3.3219;
+        double estBits = 0.223 * area * 3.3219;
         BigInteger need = BigInteger.One << (int)Math.Ceiling(estBits);
 
         var moduli = new List<ulong>();     // 0 stands for 2^storeBits
@@ -61,7 +65,7 @@ public sealed partial class DenseCounter
         ulong maxOdd = storeBits == 12 ? 4095UL : storeBits == 16 ? 65535UL : storeBits == 32 ? uint.MaxValue : ulong.MaxValue;
         ulong candidate = maxOdd | 1UL;     // descend over odd values below 2^storeBits
 
-        string id = $"n={n} bits={storeBits}", header = $"sapcrt v2 {id}";
+        string id = $"n={tag} bits={storeBits}", header = $"sapcrt v2 {id}";
         void Record(ulong m, ulong r)
         {
             moduli.Add(m);
@@ -101,7 +105,7 @@ public sealed partial class DenseCounter
         // stateFile). Each modulus gets its own file so an interrupted sweep resumes.
         string ckptDir = stateFile is null ? "." : (Path.GetDirectoryName(Path.GetFullPath(stateFile)) ?? ".");
         string? Ckpt(ulong m) => stateFile is null ? null
-            : Path.Combine(ckptDir, $"sapckpt_{n}_b{storeBits}_m{m}.bin");
+            : Path.Combine(ckptDir, $"sapckpt_{tag}_b{storeBits}_m{m}.bin");
 
         // Test hook: SAP_CRT_CORRUPT_CALL flips one bit of the N-th sweep's residue,
         // simulating a single transient bit-flip, to exercise the fault-isolation
@@ -282,7 +286,7 @@ public sealed partial class DenseCounter
         // multi-day run on non-ECC RAM is a real risk) — isolate and repair the one
         // bad residue rather than throwing away the whole campaign.
         int checksNeeded = Math.Max(1, (24 + storeBits - 1) / storeBits);
-        BigInteger healLimit = BigInteger.One << ((int)Math.Ceiling(0.25 * n * n * 3.3219) + 2 * storeBits);
+        BigInteger healLimit = BigInteger.One << ((int)Math.Ceiling(0.25 * area * 3.3219) + 2 * storeBits);
         BigInteger result = Combine();
         var checks = new List<(ulong g, ulong s)>();   // passed samples for the current residue set
         int checksPassed = 0, repairs = 0;
@@ -351,7 +355,7 @@ public sealed partial class DenseCounter
             checksPassed = 0;
         }
 
-        if (n >= 2 && !result.IsEven && !dc.Adjacent)
+        if (square && !result.IsEven && !dc.Adjacent)
             throw new InvalidOperationException("sanity check failed: A007764(n) must be even for n >= 2");
 
         log?.Invoke($"combined {moduli.Count} runs with CRT (product ~2^{(int)BigInteger.Log2(moduli.Aggregate(BigInteger.One, (a, m) => a * (m == 0 ? baseMod : m)))}), verified with {checksNeeded} extra run(s)");
@@ -360,7 +364,7 @@ public sealed partial class DenseCounter
         // Sweep up any per-sweep checkpoints (incl. orphans from moduli dropped by
         // self-heal or repair) now that the campaign has completed.
         if (stateFile is not null)
-            foreach (string f in Directory.EnumerateFiles(ckptDir, $"sapckpt_{n}_b{storeBits}_m*.bin"))
+            foreach (string f in Directory.EnumerateFiles(ckptDir, $"sapckpt_{tag}_b{storeBits}_m*.bin"))
                 try { File.Delete(f); } catch (IOException) { }
         return result;
     }

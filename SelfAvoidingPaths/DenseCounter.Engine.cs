@@ -365,7 +365,7 @@ public sealed partial class DenseCounter
             using (var bw = new BinaryWriter(cs))
             {
                 bw.Write(CkptMagic);
-                bw.Write(_o._n);
+                bw.Write(_o.GridId);
                 bw.Write(_modulus);
                 bw.Write(_o._mc.CodeSize);
                 bw.Write(_o._wc.CodeSize);
@@ -395,7 +395,7 @@ public sealed partial class DenseCounter
                 using var cs = new CrcStream(fs);
                 using var br = new BinaryReader(cs);
                 if (br.ReadInt32() != CkptMagic) return 0;
-                if (br.ReadInt32() != _o._n) return 0;
+                if (br.ReadInt32() != _o.GridId) return 0;
                 if (br.ReadUInt64() != _modulus) return 0;
                 if (br.ReadInt64() != _o._mc.CodeSize) return 0;
                 if (br.ReadInt64() != _o._wc.CodeSize) return 0;

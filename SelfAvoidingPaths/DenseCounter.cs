@@ -40,9 +40,12 @@ namespace SelfAvoidingPaths;
 /// </summary>
 public sealed partial class DenseCounter
 {
-    private readonly int _n;          // vertices per side (OEIS index)
-    private readonly int _cols;       // frontier width == _n
+    private readonly int _cols;       // vertices per row = frontier width (n for the square grid)
     private readonly int _rows;
+    /// <summary>Names the grid in state and checkpoint files: "n", or "RxC" when not square.</summary>
+    private string Tag => _rows == _cols ? $"{_cols}" : $"{_rows}x{_cols}";
+    // The grid in checkpoint headers: n for a square one (as always), else both sides.
+    private int GridId => _rows == _cols ? _cols : _rows << 8 | _cols;
     private readonly MateCodec _mc;   // full-width codec
     private readonly MateCodec _wc;   // width-1 codec for the deferred array
     private ulong[][][]? _rt;         // right-half transition tables [p][h][i], built on first run
@@ -98,13 +101,19 @@ public sealed partial class DenseCounter
         }
     }
 
-    public DenseCounter(int n)
+    public DenseCounter(int n) : this(n, n) { }
+
+    /// <summary>
+    /// Corner-to-corner paths on the rows x cols vertex grid. Memory grows as 3^cols and time
+    /// linearly in rows, so pass the shorter side as cols (the count is the same either way).
+    /// </summary>
+    public DenseCounter(int rows, int cols)
     {
-        if (n < 2) throw new ArgumentOutOfRangeException(nameof(n), "use n >= 2 (n = 1 is trivially 1)");
-        if (n > 32) throw new ArgumentOutOfRangeException(nameof(n), "mate strings are limited to 32 positions (one ulong)");
-        _n = n;
-        _cols = n;
-        _rows = n;
+        if (cols < 2 || rows < 2) throw new ArgumentOutOfRangeException(cols < 2 ? nameof(cols) : nameof(rows), "use sides >= 2 (a side of 1 gives exactly 1 path)");
+        if (cols > 32) throw new ArgumentOutOfRangeException(nameof(cols), "mate strings are limited to 32 positions (one ulong)");
+        if (rows > 65535) throw new ArgumentOutOfRangeException(nameof(rows), "at most 65535 rows");
+        _cols = cols;
+        _rows = rows;
         _mc = new MateCodec(_cols, (_cols + 1) / 2, 1, 0);
         // The deferred codec's right width is one LESS than the main codec's:
         // every group-fixed left position q >= mc.wR maps (after Shrink) to
@@ -118,7 +127,7 @@ public sealed partial class DenseCounter
     /// <summary>Exact count with fixed-width limb arithmetic.</summary>
     public BigInteger CountExact(int? maxDegreeOfParallelism = null, Action<int, int>? progress = null)
     {
-        int valWidth = Math.Max(2, (int)Math.Ceiling(0.25 * _n * _n * 3.3219 / 64.0));
+        int valWidth = Math.Max(2, (int)Math.Ceiling(0.25 * _rows * _cols * 3.3219 / 64.0));
         ulong[] answer = Run<LimbArith, ulong[]>(new LimbArith(valWidth), maxDegreeOfParallelism, progress);
         return StateStore.ToBigInteger(answer);
     }
