@@ -27,8 +27,8 @@ public sealed partial class DenseCounter
     private sealed partial class Engine<TArith, TStore>
         where TArith : struct, IArith<TStore> where TStore : class
     {
-        // "SAC2": v2 = flat 12-bit layout; older (chunked) checkpoints are rejected and the sweep restarts.
-        private const int CkptMagic = 0x53_41_43_32;
+        // "SAC3": v3 = CRC-32C trailer; older checkpoints are rejected and the sweep restarts.
+        private const int CkptMagic = 0x53_41_43_33;
         private readonly DenseCounter _o;
         private readonly TArith _a;
         private readonly ParallelOptions _opts;
@@ -340,7 +340,8 @@ public sealed partial class DenseCounter
             if (_ckptTimer.Elapsed.TotalSeconds < _ckptMinSec) return;
             string tmp = _ckpt + ".tmp";
             using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
-            using (var bw = new BinaryWriter(fs))
+            using (var cs = new CrcStream(fs))
+            using (var bw = new BinaryWriter(cs))
             {
                 bw.Write(CkptMagic);
                 bw.Write(_o._n);
@@ -349,8 +350,11 @@ public sealed partial class DenseCounter
                 bw.Write(_o._wc.CodeSize);
                 bw.Write(nextRow);
                 bw.Flush();
-                _a.Serialize(_value, fs);
-                _a.Serialize(_deferred, fs);
+                _a.Serialize(_value, cs);
+                _a.Serialize(_deferred, cs);
+                bw.Write(cs.Crc);
+                bw.Flush();
+                fs.Flush(flushToDisk: true);
             }
             File.Move(tmp, _ckpt, overwrite: true);
             _ckptTimer.Restart();
@@ -363,10 +367,12 @@ public sealed partial class DenseCounter
         private int TryLoadCheckpoint(int lastRow)
         {
             if (_ckpt is null || !File.Exists(_ckpt)) return 0;
+            bool touched = false;
             try
             {
                 using var fs = new FileStream(_ckpt, FileMode.Open, FileAccess.Read, FileShare.None, 1 << 20);
-                using var br = new BinaryReader(fs);
+                using var cs = new CrcStream(fs);
+                using var br = new BinaryReader(cs);
                 if (br.ReadInt32() != CkptMagic) return 0;
                 if (br.ReadInt32() != _o._n) return 0;
                 if (br.ReadUInt64() != _modulus) return 0;
@@ -374,12 +380,31 @@ public sealed partial class DenseCounter
                 if (br.ReadInt64() != _o._wc.CodeSize) return 0;
                 int nextRow = br.ReadInt32();
                 if (nextRow <= 0 || nextRow > lastRow) return 0;
-                _a.Deserialize(_value, fs);
-                _a.Deserialize(_deferred, fs);
+                touched = true;
+                _a.Deserialize(_value, cs);
+                _a.Deserialize(_deferred, cs);
+                uint crc = cs.Crc;
+                if (br.ReadUInt32() != crc) throw new IOException("checksum mismatch");
                 _resumed = true;
                 return nextRow;
             }
-            catch (IOException) { return 0; }   // covers EndOfStreamException (truncated file)
+            catch (IOException e)   // covers EndOfStreamException (truncated file)
+            {
+                Console.Error.WriteLine($"\r  checkpoint {Path.GetFileName(_ckpt)} is damaged ({e.Message}); restarting this sweep");
+                if (touched) { ClearStore(_value); ClearStore(_deferred); }   // partly loaded: a fresh sweep needs zeros
+                return 0;
+            }
+        }
+
+        private static unsafe void ClearStore(TStore store)
+        {
+            switch (store)
+            {
+                case Packed12Store s: NativeMemory.Clear(s.Ptr, (nuint)s.Bytes); break;
+                case Native16Store s: NativeMemory.Clear(s.Ptr, (nuint)s.Bytes); break;
+                case Array a: Array.Clear(a); break;
+                default: throw new NotSupportedException();
+            }
         }
 
         // One grid-vertex update at pair position (p, p-1), in place.

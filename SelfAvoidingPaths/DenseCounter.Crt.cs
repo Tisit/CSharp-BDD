@@ -61,7 +61,7 @@ public sealed partial class DenseCounter
         ulong maxOdd = storeBits == 12 ? 4095UL : storeBits == 16 ? 65535UL : storeBits == 32 ? uint.MaxValue : ulong.MaxValue;
         ulong candidate = maxOdd | 1UL;     // descend over odd values below 2^storeBits
 
-        string header = $"sapcrt v1 n={n} bits={storeBits}";
+        string id = $"n={n} bits={storeBits}", header = $"sapcrt v2 {id}";
         void Record(ulong m, ulong r)
         {
             moduli.Add(m);
@@ -69,32 +69,32 @@ public sealed partial class DenseCounter
             product *= m == 0 ? baseMod : m;
             if (stateFile is not null)
             {
-                if (moduli.Count == 1 && !File.Exists(stateFile)) File.WriteAllText(stateFile, header + "\n");
-                File.AppendAllText(stateFile, $"{m} {r}\n");
+                if (File.Exists(stateFile)) CrtStateFile.Append(stateFile, id, m, r);
+                else RewriteState();
             }
         }
 
         // Resume any completed runs from a previous interrupted campaign.
         if (stateFile is not null && File.Exists(stateFile))
         {
-            string[] lines = File.ReadAllLines(stateFile);
-            if (lines.Length > 0 && lines[0] == header)
+            string text = File.ReadAllText(stateFile);
+            string first = text.Split('\n')[0].TrimEnd('\r');
+            bool v1 = first == $"sapcrt v1 {id}";
+            if (first == header || v1)
             {
-                foreach (string line in lines.Skip(1))
+                var pairs = CrtStateFile.Parse(text, id, storeBits, checksums: !v1, out int dropped);
+                foreach (var (m, r) in pairs)
                 {
-                    string[] parts = line.Split(' ');
-                    if (parts.Length != 2 || !ulong.TryParse(parts[0], out ulong m) || !ulong.TryParse(parts[1], out ulong r)) continue;
                     moduli.Add(m);
                     residues.Add(r);
                     product *= m == 0 ? baseMod : m;
                     if (m != 0 && m <= candidate) candidate = m - 2;
                 }
                 if (moduli.Count > 0) log?.Invoke($"resumed {moduli.Count} completed run(s) from {Path.GetFileName(stateFile)}");
+                if (dropped > 0) log?.Invoke($"ignored {dropped} damaged line(s) in {Path.GetFileName(stateFile)}; those runs will be repeated");
+                if (dropped > 0 || v1) RewriteState();
             }
-            else
-            {
-                File.Delete(stateFile);     // stale file for a different (n, bits)
-            }
+            else log?.Invoke($"{Path.GetFileName(stateFile)} is not a state file for {id}; moved to {Path.GetFileName(CrtStateFile.SetAside(stateFile))}");
         }
 
         // Per-sweep checkpoint path (only when the user opted into persistence via
@@ -200,9 +200,26 @@ public sealed partial class DenseCounter
                     a = dc.ExactJoin(f, opts, log);
                     log?.Invoke($"exact join: middle rung loaded in {tLoad:F2}s ({f.Limbs} limbs/state), joined in {sw.Elapsed.TotalSeconds - tLoad:F2}s");
                 }
+            // Test hook: SAP_EJ_CORRUPT=1 falsifies the join's result.
+            if (Environment.GetEnvironmentVariable("SAP_EJ_CORRUPT") == "1") a += 2;
+            // A disagreement means a corrupt residue or a wrong exact join. A from-scratch rerun
+            // decides: the residue is replaced, or the exact join is dropped and the campaign goes on.
             for (int i = 0; i < moduli.Count; i++)
-                if (a % (moduli[i] == 0 ? baseMod : moduli[i]) != residues[i])
-                    throw new InvalidOperationException($"exact join disagrees with the residue of run {i + 1} (modulus {moduli[i]})");
+            {
+                ulong want = (ulong)(a % (moduli[i] == 0 ? baseMod : moduli[i]));
+                if (want == residues[i]) continue;
+                log?.Invoke($"exact join disagrees with the residue of run {i + 1} (modulus {moduli[i]}); re-running it from scratch");
+                ulong again = RunMod(moduli[i], scratch: true);
+                if (again != residues[i])
+                {
+                    residues[i] = again;
+                    RewriteState();
+                }
+                if (again == want) { log?.Invoke("the recorded residue was corrupt; replaced"); continue; }
+                log?.Invoke("the rerun disagrees with the exact join too -> dropping the exact join, continuing with ordinary runs");
+                lad.DropExactJoin();
+                return null;
+            }
             if (n >= 2 && !a.IsEven) throw new InvalidOperationException("sanity check failed: A007764(n) must be even for n >= 2");
             log?.Invoke($"exact join matches all {moduli.Count} recorded residues (~2^{(int)BigInteger.Log2(product)} of checks); no further runs");
             if (stateFile is not null && File.Exists(stateFile)) File.Delete(stateFile);
@@ -276,10 +293,7 @@ public sealed partial class DenseCounter
         // Rewrite the whole state file (used after a repair replaces a residue).
         void RewriteState()
         {
-            if (stateFile is null) return;
-            var sb = new System.Text.StringBuilder(header).Append('\n');
-            for (int i = 0; i < moduli.Count; i++) sb.Append(moduli[i]).Append(' ').Append(residues[i]).Append('\n');
-            File.WriteAllText(stateFile, sb.ToString());
+            if (stateFile is not null) CrtStateFile.Write(stateFile, header, id, moduli.Zip(residues));
         }
 
         // Verification: fresh moduli must reproduce the combined value. One check
@@ -434,7 +448,7 @@ public sealed partial class DenseCounter
     // The header pins only (n, bits): the list is deterministic and a part's
     // share (i % parts) does not depend on its length, so a campaign can be
     // extended with a larger --crt-runs and existing files stay valid.
-    private static string PartHeader(int n, int storeBits) => $"sapcrt-part v2 n={n} bits={storeBits}";
+    private static string PartHeader(int n, int storeBits) => $"sapcrt-part v3 n={n} bits={storeBits}";
 
     /// <summary>
     /// Run this machine's share (list indices i with i % parts == part-1) of a
@@ -450,22 +464,22 @@ public sealed partial class DenseCounter
         if (storeBits is not (12 or 16 or 32 or 64)) throw new ArgumentOutOfRangeException(nameof(storeBits));
         List<ulong> moduli = CrtModuli(storeBits, runs);
         var mine = Enumerable.Range(0, runs).Where(i => i % parts == part - 1).Select(i => moduli[i]).ToList();
-        string header = PartHeader(n, storeBits);
+        string id = $"n={n} bits={storeBits}", header = PartHeader(n, storeBits);
 
         var done = new HashSet<ulong>();
         if (File.Exists(stateFile))
         {
-            string[] lines = File.ReadAllLines(stateFile);
-            if (lines.Length == 0 || lines[0] != header)
-                throw new InvalidOperationException($"\"{stateFile}\" belongs to a different split campaign ({(lines.Length > 0 ? lines[0] : "empty")}); move it away first.");
-            foreach (string line in lines.Skip(1))
-            {
-                string[] p = line.Split(' ');
-                if (p.Length == 2 && ulong.TryParse(p[0], out ulong m) && ulong.TryParse(p[1], out _)) done.Add(m);
-            }
+            string text = File.ReadAllText(stateFile), first = text.Split('\n')[0].TrimEnd('\r');
+            bool v2 = first == $"sapcrt-part v2 {id}";
+            if (first != header && !v2)
+                throw new InvalidOperationException($"\"{stateFile}\" belongs to a different split campaign ({(first.Length > 0 ? first : "empty")}); move it away first.");
+            var pairs = CrtStateFile.Parse(text, id, storeBits, checksums: !v2, out int dropped);
+            foreach (var (m, _) in pairs) done.Add(m);
+            if (dropped > 0) log?.Invoke($"ignored {dropped} damaged line(s); those runs will be repeated");
+            if (dropped > 0 || v2) CrtStateFile.Write(stateFile, header, id, pairs);
             if (done.Count > 0) log?.Invoke($"resumed: {done.Count} of this part's {mine.Count} run(s) already done");
         }
-        else File.WriteAllText(stateFile, header + "\n");
+        else CrtStateFile.Write(stateFile, header, id, []);
 
         var dc = new DenseCounter(n);
         string dir = Path.GetDirectoryName(Path.GetFullPath(stateFile)) ?? ".";
@@ -498,7 +512,7 @@ public sealed partial class DenseCounter
                     r = r2;
                 }
             }
-            File.AppendAllText(stateFile, $"{m} {r}\n");
+            CrtStateFile.Append(stateFile, id, m, r);
         }
         log?.Invoke($"part {part}/{parts} complete: {mine.Count} run(s) in {Path.GetFileName(stateFile)}");
     }
@@ -520,18 +534,17 @@ public sealed partial class DenseCounter
         var res = new Dictionary<ulong, ulong>();
         foreach (string f in stateFiles)
         {
-            string[] lines = File.ReadAllLines(f);
-            var h = lines.Length > 0 ? System.Text.RegularExpressions.Regex.Match(lines[0],
-                @"^sapcrt-part v2 n=(\d+) bits=(\d+)$") : null;
-            if (h is null || !h.Success) throw new InvalidOperationException($"\"{f}\" is not a split-campaign state file");
-            int fn = int.Parse(h.Groups[1].Value), fb = int.Parse(h.Groups[2].Value);
+            string text = File.ReadAllText(f), first = text.Split('\n')[0].TrimEnd('\r');
+            var h = System.Text.RegularExpressions.Regex.Match(first, @"^sapcrt-part v([23]) (n=(\d+) bits=(\d+))$");
+            if (!h.Success) throw new InvalidOperationException($"\"{f}\" is not a split-campaign state file");
+            int fn = int.Parse(h.Groups[3].Value), fb = int.Parse(h.Groups[4].Value);
             if ((n ?? fn) != fn || (bits ?? fb) != fb)
-                throw new InvalidOperationException($"\"{f}\" is from a different campaign ({lines[0]})");
+                throw new InvalidOperationException($"\"{f}\" is from a different campaign ({first})");
             (n, bits) = (fn, fb);
-            foreach (string line in lines.Skip(1))
+            var pairs = CrtStateFile.Parse(text, h.Groups[2].Value, fb, checksums: h.Groups[1].Value == "3", out int dropped);
+            if (dropped > 0) log?.Invoke($"{Path.GetFileName(f)}: ignored {dropped} damaged line(s)");
+            foreach (var (m, r) in pairs)
             {
-                string[] p = line.Split(' ');
-                if (p.Length != 2 || !ulong.TryParse(p[0], out ulong m) || !ulong.TryParse(p[1], out ulong r)) continue;
                 if (res.TryGetValue(m, out ulong prev) && prev != r)
                     throw new InvalidOperationException($"conflicting residues for modulus {m}: {prev} vs {r} — rerun that modulus");
                 res[m] = r;

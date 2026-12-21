@@ -564,6 +564,15 @@ public sealed partial class DenseCounter
             foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{_n}_b{_bits}.*")) File.Delete(f);
         }
 
+        /// <summary>Give up on the exact join: forget the middle rung, so later runs sweep normally.</summary>
+        public void DropExactJoin()
+        {
+            ExactJoin = false;
+            DeleteRung(_maxRung);
+            SetPlan(_plan!.Where(k => k < _maxRung && _ready.Contains(k)).ToArray());
+            SavePlan();
+        }
+
         private void DeleteRung(int k)
         {
             foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{_n}_b{_bits}_r{k}_*")) File.Delete(f);
