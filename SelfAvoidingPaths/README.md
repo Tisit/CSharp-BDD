@@ -93,6 +93,11 @@ dotnet run   -c Release -- --ooc --maxram 6 <n>   # out-of-core: bounded RAM (se
 dotnet run   -c Release -- --cores 4 <n>          # cap worker threads (default: all cores)
 ```
 
+The command line is strict: an unknown, repeated or misplaced option, or one with a missing or
+invalid value, stops the program before anything runs. Exit codes: **0** success, **1** the result
+contradicts a known value, a self-test failed or `--maxram` aborted the run, **2** bad arguments.
+An internal error ends with an unhandled exception (also nonzero).
+
 ### Out-of-core mode (`--ooc`) — break the RAM wall
 
 Since memory triples per step, RAM eventually caps n. `--ooc` removes that cap by
@@ -208,7 +213,7 @@ extra speed (the real speed knobs are `--lookahead` and `--fast`).
 
 ### Dense engine (`--dense`, `--mod`, `--crt`) — the record-holder's method
 
-A second, independent engine ([DenseCounter.cs](DenseCounter.cs)) ports the method
+A second, independent engine ([DenseCounter.cs](DenseCounter.cs); file list below) ports the method
 that extended A007764 to **n = 26/27** (Iwashita et al., TCS-TR-A-13-64, 2013;
 reference code [GGCount](https://github.com/kunisura/GGCount)):
 
@@ -266,7 +271,8 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   n=21 one residue 22.4 → 16.1 s, n=19 `--crt` campaign 57.2 → 36.2 s (1.58×).
 - **Adjacent corners (`--mitm --adjacent`, OEIS A271507).** The same middle vector
   joined with itself (vertical flip, no column reversal) counts NW-to-SW paths.
-  Matches A271507 for n = 2–14 and gives n = 15–20 (n=20: 108 s).
+  Matches A271507 for n = 2–14 and gives n = 15–22, each verified with held-out moduli
+  (n=20: 108 s, n=22: 1,257 s on the desktop; values in [RESEARCH-BRIEF.md](RESEARCH-BRIEF.md)).
 - **Re-deriving a known term (`--crt-known`).** For n ≤ 27 (OEIS values are
   built in), every residue is checked against the published a(n) and the
   campaign stops once the moduli's product exceeds it, with no held-out check
@@ -282,6 +288,15 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   `--ladder-disk R,W`) within `--ladder-gb` of space. Measured: n=20 0.79× of a
   plain campaign on the desktop; n=22 0.74× and n=23 0.75× (6.16 h) on the N100
   with NVMe. On a ~0.5 GB/s SATA SSD it gained nothing at n=22.
+  With `--mitm` (even n) a rung may sit at the middle row: n=22 took 0.70× of plain `--mitm`
+  on the N100.
+- **Exact join (`--ladder --mitm --exact-join`, even n).** Once the middle row's exact vector is
+  known, one multi-limb join gives a(n) itself and ends the campaign: no further runs and no
+  held-out verification sweeps. The result is checked against every residue recorded so far.
+  The planner picks the lower rungs (or give them with `--rungs`). If the exact vector would
+  take over 40% of RAM, the join goes through group files on disk. If the plan does not fit
+  `--ladder-gb`, the ordinary ladder runs instead. Measured on the desktop at n=20: 63 s against
+  100 s for plain `--mitm` (0.63×). Not run above n=20; n=24 needs about 340 GB of disk.
 - **Crash-safe CRT campaigns (two layers).** *Between* sweeps, each completed
   run's `(modulus, residue)` is appended to `sapcrt_<n>_b<bits>.state`; an
   interrupted campaign resumes it automatically (finished runs never lost).
@@ -306,6 +321,16 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   reconstruction, extra runs with fresh moduli (≥ ~24 bits' worth) must reproduce
   the value. An undershot estimate self-heals (the failed check folds into the
   CRT set). A free parity sanity check (A007764(n) is even for n ≥ 2) runs at the end.
+
+| file | contents |
+|------|----------|
+| [DenseCounter.cs](DenseCounter.cs) | method overview, public entry points, shared tables |
+| [MateCodec.cs](MateCodec.cs) | mate strings and their minimal perfect hash |
+| [CounterStores.cs](CounterStores.cs) | 64/32/16/12-bit and limb counter storage |
+| [DenseCounter.Engine.cs](DenseCounter.Engine.cs) | the sweep: rows, checkpoints, scheduling, generic update |
+| [DenseCounter.Engine.Right.cs](DenseCounter.Engine.Right.cs), [DenseCounter.Engine.Left.cs](DenseCounter.Engine.Left.cs) | specialized updates |
+| [DenseCounter.Crt.cs](DenseCounter.Crt.cs) | CRT campaigns, split campaigns and merge |
+| [DenseCounter.Mitm.cs](DenseCounter.Mitm.cs), [DenseCounter.Ladder.cs](DenseCounter.Ladder.cs), [DenseCounter.ExactJoin.cs](DenseCounter.ExactJoin.cs) | meet in the middle, residue ladder, exact join |
 
 ```
 dotnet run -c Release -- --dense 18        # exact, dense engine
@@ -442,7 +467,8 @@ To push further on the same hardware:
 ## Verification
 
 `--selftest` checks n = 1..8 against the known sequence; combined with `--dense`
-or `--crt` (plus `--bits`, `--mitm`, `--ladder`) it runs those engines instead.
+or `--crt` (plus `--bits`, `--mitm`, `--adjacent`, `--ladder`, `--exact-join`) it runs those
+engines instead.
 Larger runs auto-verify against the built-in OEIS values up to n=27. Runs here have also
 been confirmed against the paper's Table 2 for n up to 16 (48- and 55-digit
 values match exactly).

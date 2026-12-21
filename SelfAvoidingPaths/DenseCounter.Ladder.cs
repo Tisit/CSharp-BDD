@@ -78,6 +78,11 @@ public sealed partial class DenseCounter
         private const double PrefetchStealRowsPerDigit = 0.04;  // sweep slowdown while the prefetch thread runs
         private const double DumpRows = 0.26;             // one dump (load + pack + write)
         private const double BuildRowsPerDigit2 = 0.021, BuildRowsPerDigit = 0.32;   // Garner build: a j^2 + b j
+        // --exact-join (fitted 2026-12-21: test box n = 16, 18 and dev box n = 20; n >= 22 not measured).
+        private const double ExactLoadRows = 0.16;        // rung -> exact values, per digit and limb
+        private const double ExactRegroupFactor = 1.4;    // on-disk mode: the same pass plus routing to group files
+        private const double ExactJoinRows = 3.0;         // per (limb x partner addition per state) / (n - 1)
+        private const double ExactJoinBase = 0.5;
         private readonly int _n, _bits, _lastBoundary, _runs, _checkRuns;
         private readonly long _count;
         private readonly string _dir;
@@ -135,16 +140,20 @@ public sealed partial class DenseCounter
                 _tRow = double.Parse(kv["trow"], CultureInfo.InvariantCulture);
                 _rd = double.Parse(kv["read"], CultureInfo.InvariantCulture);
                 _wr = double.Parse(kv["write"], CultureInfo.InvariantCulture);
+                if (ExactJoin && (kv.GetValueOrDefault("exact") == "0" || !_plan!.Contains(_maxRung)))
+                {
+                    ExactJoin = false;
+                    _log?.Invoke("ladder: the resumed plan has no exact join; --exact-join ignored");
+                }
                 _log?.Invoke($"ladder: resumed plan, rungs at row {string.Join(", ", _plan!)}");
             }
-            else if (opt.Rungs is not null || ExactJoin)
+            else if (opt.Rungs is not null)
             {
-                // --exact-join: the middle rung is always in the plan (the model does not cover
-                // the exact join yet, so lower rungs come only from --rungs).
+                // --exact-join: the middle rung is always in the plan.
                 int[] r = [.. opt.Rungs ?? [], .. ExactJoin ? [_maxRung] : Array.Empty<int>()];
                 SetPlan(r.Where(k => k >= 2 && k <= _maxRung && Required(k) < _runs).Distinct().Order().ToArray());
                 SavePlan();
-                _log?.Invoke($"ladder: rungs at row {string.Join(", ", _plan!)} ({(opt.Rungs is null ? "exact join" : "given")}; residues needed {string.Join(", ", _plan!.Select(k => _req[k]))})");
+                _log?.Invoke($"ladder: rungs at row {string.Join(", ", _plan!)} (given; residues needed {string.Join(", ", _plan!.Select(k => _req[k]))})");
             }
             else _log?.Invoke("ladder: plan follows the first measured row time");
 
@@ -156,7 +165,7 @@ public sealed partial class DenseCounter
         }
 
         /// <summary>--exact-join is active: once the middle rung is ready, one exact join ends the campaign.</summary>
-        public bool ExactJoin { get; }
+        public bool ExactJoin { get; private set; }
         public int MiddleRung => _maxRung;
         public bool IsReady(int k) => _ready.Contains(k);
 
@@ -172,10 +181,11 @@ public sealed partial class DenseCounter
             return (int)((bits + 63) / 64);
         }
 
+        internal int ReadyDigits(int k) => int.Parse(File.ReadAllText(Marker(k, "ready")).Trim()["digits=".Length..]);
+
         private BigInteger[] ExactMods(int k)
         {
-            int j = int.Parse(File.ReadAllText(Marker(k, "ready")).Trim()["digits=".Length..]);
-            return Enumerable.Range(0, j).Select(i => ModVal(_order[i])).ToArray();
+            return Enumerable.Range(0, ReadyDigits(k)).Select(i => ModVal(_order[i])).ToArray();
         }
 
         /// <summary>The ready rung k as an exact vector in RAM (Horner over its mixed-radix digit files).</summary>
@@ -281,7 +291,7 @@ public sealed partial class DenseCounter
         }
 
         private void SavePlan() => File.WriteAllText(PlanPath, string.Create(CultureInfo.InvariantCulture,
-            $"rungs={string.Join(",", _plan!)}\ntrow={_tRow}\nread={_rd}\nwrite={_wr}\n"));
+            $"rungs={string.Join(",", _plan!)}\ntrow={_tRow}\nread={_rd}\nwrite={_wr}\nexact={(ExactJoin ? 1 : 0)}\n"));
 
         // ---- planning: a time model fed by the measured row time and disk speeds
 
@@ -299,6 +309,7 @@ public sealed partial class DenseCounter
             double plain = (_runs + _checkRuns) * (_lastBoundary - 1 + _joinRows) * _tRow;
             int[] best = [];
             double bestT = plain, bestPeak = 0;
+            if (ExactJoin && PlanExact(cands, plain, lr, boundary, idx, m)) return;
             void Try(int[] r)
             {
                 var (t, peak) = Simulate(r);
@@ -322,10 +333,88 @@ public sealed partial class DenseCounter
             AddDumps(lr, idx, m, boundary);
         }
 
-        /// <summary>(campaign seconds, peak disk GB) for a fresh campaign with these rungs.</summary>
-        private (double seconds, double peakGb) Simulate(int[] rungs)
+        /// <summary>
+        /// --exact-join: the fastest plan made of the middle rung plus up to three lower ones that fits
+        /// the disk budget. False (and ExactJoin off) if none fits; the ordinary plan is used then.
+        /// </summary>
+        private bool PlanExact(int[] cands, double plain, LadderRun lr, int boundary, int idx, ulong m)
         {
-            double S = FileGb, t = _checkRuns * (_lastBoundary - 1 + _joinRows) * _tRow, peak = 0, prevSweep = 0;
+            int[] best = [];
+            double bestT = double.PositiveInfinity, bestPeak = 0, minPeak = double.PositiveInfinity;
+            int[] lower = cands.Where(k => k < _maxRung).ToArray();
+            void Extend(int from, int[] chosen)
+            {
+                int[] r = [.. chosen, _maxRung];
+                var (t, peak) = Simulate(r, exact: true);
+                minPeak = Math.Min(minPeak, peak);
+                if (peak <= _budget && t < bestT) { bestT = t; bestPeak = peak; best = r; }
+                if (chosen.Length < 3)
+                    for (int i = from; i < lower.Length; i++) Extend(i + 1, [.. chosen, lower[i]]);
+            }
+            bool possible = cands.Contains(_maxRung);
+            if (possible) Extend(0, []);
+            if (best.Length == 0)
+            {
+                ExactJoin = false;
+                _log?.Invoke(possible
+                    ? $"ladder: the exact join needs ~{minPeak:F1} GB of disk, budget {_budget:F1} GB -> ordinary ladder"
+                    : "ladder: the middle rung cannot be built in this campaign -> no exact join");
+                return false;
+            }
+            SetPlan(best);
+            SavePlan();
+            _log?.Invoke($"ladder: avg row ~{_tRow:F1}s, disk read {_rd:F2} / write {_wr:F2} GB/s, budget {_budget:F0} GB: rungs at row " +
+                $"{string.Join(", ", best)} (residues needed {string.Join(", ", best.Select(k => _req[k]))}), then one exact join " +
+                $"{(ExactInRam(_req[_maxRung] - 1, out _, out _) ? "in RAM" : "on disk")}; predicted {bestT / plain:P0} of plain " +
+                $"({bestT / 3600:F2} h vs {plain / 3600:F2} h), peak disk ~{bestPeak:F1} GB");
+            AddDumps(lr, idx, m, boundary);
+            return true;
+        }
+
+        /// <summary>Whether the exact middle vector (from <paramref name="digits"/> digits) is held in RAM by the exact join.</summary>
+        internal bool ExactInRam(int digits, out int limbs, out int bytes)
+        {
+            long bits = (_order.Take(digits).Select(ModVal).Aggregate(BigInteger.One, (a, b) => a * b) - 1).GetBitLength();
+            bytes = (int)((bits + 7) / 8);
+            limbs = (int)((bits + 63) / 64);
+            return Environment.GetEnvironmentVariable("SAP_EJ_BUCKETS") != "1"
+                && _count * limbs * 8 <= 0.4 * GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        }
+
+        // Open meanders A005316(k) for odd k <= 23: the partner pairs of class k (--meanders).
+        private static readonly double[] MeanderPairs =
+            [1, 2, 8, 42, 262, 1828, 13820, 110954, 933458, 8152860, 73424650, 678390116];
+
+        /// <summary>Partner additions per state in the join: sum over odd k of C(n,k)/2 * A005316(k), over the states.</summary>
+        private double PartnersPerState()
+        {
+            double sum = 0, binom = 1, last = 0;
+            for (int k = 1; k <= _n; k++)
+            {
+                binom = binom * (_n - k + 1) / k;
+                if (k % 2 == 0) continue;
+                last = k / 2 < MeanderPairs.Length ? MeanderPairs[k / 2] : last * 9.5;   // growth ratio past the table
+                sum += binom / 2 * last;
+            }
+            return sum / _count;
+        }
+
+        /// <summary>(seconds, extra disk GB) of the exact join off a middle rung of <paramref name="digits"/> digits.</summary>
+        private (double seconds, double diskGb) ExactCost(int digits)
+        {
+            bool ram = ExactInRam(digits, out int limbs, out int bytes);
+            double read = digits * FileGb / _rd, load = ExactLoadRows * digits * limbs * _tRow;
+            double join = (ExactJoinRows * limbs * PartnersPerState() / (_n - 1) + ExactJoinBase) * _tRow;
+            if (ram) return (Math.Max(read, load) + join, 0);
+            double groups = _count * (4.0 + bytes) / 1e9;
+            return (Math.Max(read + groups / _wr, load * ExactRegroupFactor) + Math.Max(join, groups / _rd), groups);
+        }
+
+        /// <summary>(campaign seconds, peak disk GB) for a fresh campaign with these rungs; exact = it ends
+        /// with one exact join as soon as the middle rung is ready (no verification runs).</summary>
+        private (double seconds, double peakGb) Simulate(int[] rungs, bool exact = false)
+        {
+            double S = FileGb, t = exact ? 0 : _checkRuns * (_lastBoundary - 1 + _joinRows) * _tRow, peak = 0, prevSweep = 0;
             int cores = Environment.ProcessorCount, ready = 1;
             bool prefetched = false;
             var req = rungs.ToDictionary(k => k, Required);
@@ -363,6 +452,11 @@ public sealed partial class DenseCounter
                         t += Math.Max((BuildRowsPerDigit2 * j * j + BuildRowsPerDigit * j) * _tRow, (j + 1) * S / _rd + (j - 1) * S / _wr);
                         ready = k;
                         prefetched = false;
+                        if (exact && k == _maxRung)
+                        {
+                            var (te, disk) = ExactCost(j);
+                            return (t + te, Math.Max(peak, j * S + disk));
+                        }
                     }
             }
             return (t, peak);

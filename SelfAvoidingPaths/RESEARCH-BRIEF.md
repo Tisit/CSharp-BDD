@@ -13,7 +13,9 @@ measured costs, invariants, rejected ideas, open directions.
   record frontier is n = 27 (Iwashita et al.); reference values up to n = 27 are
   in `Program.cs` (`known`), so every n <= 27 auto-verifies.
 
-## Current engine (DenseCounter.cs)
+## Current engine (DenseCounter*.cs, MateCodec.cs, CounterStores.cs)
+
+Line numbers quoted for `DenseCounter.cs` below predate its split into several files (2026-12-21).
 
 A C# port of GGCount (Iwashita, Nakazawa, Kawahara, Uno, Minato, TCS-TR-A-13-64):
 
@@ -528,7 +530,7 @@ estimates, calibrated on the 671 s n=24 12-bit sweep and ~3.05x per +1 n; not me
 
 ## Unexploited-properties survey (2026-11-09)
 
-**Ladder + mitm compose, and the rung may sit AT the middle row (prototype, uncommitted).**
+**Ladder + mitm compose, and the rung may sit AT the middle row (built, committed 2026-11-10).**
 `a(n) = f^T J f` needs only the middle-row vector f, whose largest entry has ~47% of a(n)'s
 bits (`SAP_ROWBITS`: n=14 63/136, n=16 85/181, n=18 110/232). Once f is exact (13 of 25
 residues at n=20, 19 of 36 at n=24), the remaining runs skip the sweep: load f mod m, join.
@@ -734,3 +736,31 @@ parse.py`; `fit.py` replays `Simulate`). Row time 10.8 s.
   2.5 / 2.0 GB/s rung 9, 2.43 h (0.70x, 132 GB). The refit moves the ratios by 0.00-0.02; the earlier
   0.63x needed 254-272 GB, which neither machine has (free on 2026-11-15: dev C: 161 GB, D: 122 GB;
   test box D: ~148 GB). A middle rung (row 12) is no longer chosen at any budget.
+
+## Exact join in the ladder planner (2026-12-21)
+
+`--exact-join` no longer needs `--rungs`: `PlanExact` tries the middle rung with up to three lower
+rungs and takes the fastest that fits the disk budget, else falls back to the ordinary plan.
+`Simulate(rungs, exact)` stops when the middle rung is ready and adds `ExactCost`:
+
+- load = 0.16 rows per digit and limb (or the disk read, if longer);
+- join = 3.0 L P / (n-1) + 0.5 rows, with L limbs and P partner additions per state
+  (sum over odd k of C(n,k)/2 A005316(k), over the states);
+- on disk: 1.4x the load (regroup) or read + write, then the join or the read-back.
+
+Fitted to test-box runs at n = 16, 18 and the 2026-11-21 dev-box runs at n = 20 (partly from rounded
+notes). `research/ladder_refit_2026_11_15/exact.py` replays them:
+
+| campaign | exact join: model / measured | whole campaign: model / measured |
+|---|---:|---:|
+| test box n=18, rungs 3,9, RAM | 1.9 / 1.4 s | 24.7 / 17.9 s |
+| test box n=18, rungs 3,9, disk | 2.2 / 1.8 s | 25.0 / 18.3 s |
+| dev n=20, rungs 5,10, RAM | 5.7 / 6.3 s | 45.3 / 70.7 s |
+| dev n=20, rungs 3,6,10, RAM | 5.7 / 6.3 s | 43.9 / 61.4 s |
+| dev n=20, rungs 3,6,10, disk | 6.4 / 9.0 s | 44.7 / 69.6 s |
+
+So the campaign totals are off by up to ~40% either way at these small n: the older ladder constants
+were fitted at n=22 on the test box. It does rank the two n=20 rung choices correctly.
+**Not measured at n >= 22.** Model only, n=24 on the test box with rungs 4,7,12: 7.8 h against
+13.35 h for plain mitm (0.58x), 339 GB of disk, more than either machine has free. An automatic plan
+cannot use rung 2, because it is made at the second measured row; pass `--rungs` for that.

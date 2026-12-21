@@ -9,7 +9,7 @@ of partial solutions that reach it.
 
 | Engine | Source | Flags | Role |
 |---|---|---|---|
-| **Dense + CRT** (GGCount port) | `DenseCounter.cs` | `--dense`, `--mod`, `--crt`, `--bits` | primary; used for n = 20–24 |
+| **Dense + CRT** (GGCount port) | `DenseCounter*.cs` | `--dense`, `--mod`, `--crt`, `--bits` | primary; used for n = 20–24 |
 | Frontier / SIMPATH (hash-table) | `FrontierCounter.cs`, `StateStore.cs` | default (no flag) | original engine; reference and out-of-core |
 
 Sections 1–4 cover the dense engine. Section 5 covers the hash engine.

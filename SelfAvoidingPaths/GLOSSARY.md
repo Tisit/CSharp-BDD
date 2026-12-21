@@ -32,7 +32,7 @@ Sources: [README.md](README.md), [ALGORITHM-pseudocode.md](ALGORITHM-pseudocode.
 | **Row boundary** | Point between two rows, where the *deferred* array is empty. Checkpoints, ladder rungs and the mitm cut live here. |
 | **SIMPATH** | Knuth's frontier algorithm for simple paths (TAOCP 4A §7.1.4 ex. 225). Basis of the original hash engine. |
 | **Hash engine / frontier engine** | The original engine (`FrontierCounter.cs`, `StateStore.cs`): keyed states in sharded hash tables. Default with no flag; supports `--ooc`. |
-| **GGCount** | Reference implementation (Iwashita et al., 2013) of the dense method. Our `DenseCounter.cs` is a C# port. |
+| **GGCount** | Reference implementation (Iwashita et al., 2013) of the dense method. Our `DenseCounter*.cs` is a C# port. |
 | **Iwashita–Kawahara–Minato "direct" form** | Memory-lean variant of SIMPATH used by the hash engine (TCS-TR-A-12-60). |
 | **ANCHOR / INTERIOR** | Hash-engine mate markers: an open end whose fragment reaches a terminal; a vertex of degree 2. |
 | **LeaveOk** | Hash-engine test that a vertex may leave the frontier (it is interior, or untouched and not a terminal). |
@@ -43,7 +43,7 @@ Sources: [README.md](README.md), [ALGORITHM-pseudocode.md](ALGORITHM-pseudocode.
 
 | Term | Meaning |
 |---|---|
-| **Dense engine** (`--dense`, `--mod`, `--crt`) | Primary engine (`DenseCounter.cs`). Counts live in a plain array indexed by state rank. No hashing. |
+| **Dense engine** (`--dense`, `--mod`, `--crt`) | Primary engine (`DenseCounter*.cs`). Counts live in a plain array indexed by state rank. No hashing. |
 | **Mate string, parenthesis form** | Per position: `.` (no edge crosses), `(` (arc opens, partner to the right), `)` (arc closes, partner to the left). 2 bits each, packed in one `ulong` (hence **n ≤ 32**). |
 | **Motzkin path / Motzkin number** | A balanced parenthesis string with dots. Valid states are Motzkin paths with one exception: one unmatched `)`. The Motzkin counts drive the ranking tables. |
 | **Free end** | The single unmatched `)`: the open end of the fragment that started at s. The path is complete when it sits at position 0 at the end of the sweep. |
