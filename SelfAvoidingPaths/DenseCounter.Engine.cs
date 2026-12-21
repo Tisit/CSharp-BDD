@@ -235,6 +235,27 @@ public sealed partial class DenseCounter
             long size = _o._mc.CodeSize;
             long chunks = (size + LadderRun.Chunk - 1) / LadderRun.Chunk;
             ulong m = _modulus;
+            if (boundary == lr.JoinOrderRow)
+            {
+                // --exact-join: the middle rung is stored in the order the join reads it.
+                var order = _o.MiddleOrder;
+                Parallel.For(0L, chunks, _opts, () => (new ulong[LadderRun.Chunk], new long[LadderRun.Chunk]), (c, _, st) =>
+                {
+                    var (buf, codes) = st;
+                    long start = c * LadderRun.Chunk;
+                    int len = (int)Math.Min(LadderRun.Chunk, size - start);
+                    order.Codes(start, codes.AsSpan(0, len));
+                    for (int k = 0; k < len; k++)
+                    {
+                        ulong v = codes[k] < 0 ? 0 : _a.Load(_value, codes[k]);
+                        buf[k] = m == 0 ? v : v % m;
+                    }
+                    lr.Dump(boundary, start, buf.AsSpan(0, len));
+                    return st;
+                }, _ => { });
+                lr.Dumped.Add(boundary);
+                return;
+            }
             Parallel.For(0L, chunks, _opts, () => new ulong[LadderRun.Chunk], (c, _, buf) =>
             {
                 long start = c * LadderRun.Chunk;

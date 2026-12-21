@@ -189,13 +189,29 @@ if (ldi >= 0)
     bool hasDir = ldi + 1 < argList.Count && !argList[ldi + 1].StartsWith("--") && !int.TryParse(argList[ldi + 1], out _);
     string ldir = hasDir ? argList[ldi + 1] : ".";
     argList.RemoveRange(ldi, hasDir ? 2 : 1);
-    double? lgb = null;
+    double? lgb = null, lgb2 = null;
+    // --ladder-dir2 <dir>: put part of the middle rung on a second drive.
+    string? ldir2 = null;
+    int l2i = argList.IndexOf("--ladder-dir2");
+    if (l2i >= 0)
+    {
+        if (l2i + 1 >= argList.Count || argList[l2i + 1].StartsWith("--")) { Console.Error.WriteLine("--ladder-dir2 requires a directory."); return 2; }
+        ldir2 = argList[l2i + 1];
+        argList.RemoveRange(l2i, 2);
+        if (string.Equals(Path.GetFullPath(ldir2), Path.GetFullPath(ldir), StringComparison.OrdinalIgnoreCase))
+        { Console.Error.WriteLine("--ladder-dir2 must differ from the --ladder directory."); return 2; }
+    }
     int lgi = argList.IndexOf("--ladder-gb");
     if (lgi >= 0)
     {
-        if (lgi + 1 >= argList.Count || !double.TryParse(argList[lgi + 1], System.Globalization.CultureInfo.InvariantCulture, out double g) || g < 0)
-        { Console.Error.WriteLine("--ladder-gb requires a number of GB."); return 2; }
-        lgb = g;
+        double[]? gb = null;
+        if (lgi + 1 < argList.Count)
+            try { gb = argList[lgi + 1].Split(',').Select(x => double.Parse(x, System.Globalization.CultureInfo.InvariantCulture)).ToArray(); }
+            catch (FormatException) { }
+        if (gb is not { Length: 1 or 2 } || gb.Any(x => !(x >= 0)))
+        { Console.Error.WriteLine("--ladder-gb requires a number of GB, or two (G,G2) with --ladder-dir2."); return 2; }
+        lgb = gb[0];
+        if (gb.Length == 2) lgb2 = gb[1];
         argList.RemoveRange(lgi, 2);
     }
     int[]? rungs = null;
@@ -218,10 +234,14 @@ if (ldi >= 0)
         disk = (dr, dw);
         argList.RemoveRange(dki, 2);
     }
+    if (lgb2 is not null && ldir2 is null) { Console.Error.WriteLine("--ladder-gb G,G2 needs --ladder-dir2."); return 2; }
+    if (ldir2 is not null && lgb2 is null
+        && string.Equals(Path.GetPathRoot(Path.GetFullPath(ldir2)), Path.GetPathRoot(Path.GetFullPath(ldir)), StringComparison.OrdinalIgnoreCase))
+    { Console.Error.WriteLine("--ladder-dir2 is on the same drive as the --ladder directory; give both budgets with --ladder-gb G,G2."); return 2; }
     // --exact-join (with --mitm, even n): the middle rung is built if it fits the disk budget, then
-    // one exact join ends the campaign, in RAM or through group files (DenseCounter.ExactJoin.cs).
+    // one exact join ends the campaign (DenseCounter.ExactJoin.cs).
     bool exactJoin = argList.Remove("--exact-join");
-    ladderOpt = new LadderOptions(ldir, lgb, rungs, disk?.r, disk?.w, exactJoin);
+    ladderOpt = new LadderOptions(ldir, lgb, rungs, disk?.r, disk?.w, exactJoin, ldir2, lgb2);
     if (!crt || crtPart is not null) { Console.Error.WriteLine("--ladder needs --crt or --crt-known (not --crt-part)."); return 2; }
 }
 
@@ -318,7 +338,7 @@ if (args.Length > 0 && args[0] is not ("--help" or "-h"))
     {
         Console.Error.WriteLine(stray switch
         {
-            "--rungs" or "--ladder-gb" or "--ladder-disk" when ladderOpt is null => $"{stray} needs --ladder.",
+            "--rungs" or "--ladder-gb" or "--ladder-disk" or "--ladder-dir2" when ladderOpt is null => $"{stray} needs --ladder.",
             "--maxram" or "--checkpoint" or "--checkpoint-every" or "--stop-at" or "--lookahead" or "--bits" or "--mod"
                 => $"{stray}: missing or invalid value, or given twice.",
             _ => $"Unrecognized or misplaced argument: {stray}",
@@ -376,6 +396,7 @@ if (args.Length == 0 || args[0] is "--help" or "-h")
     Console.WriteLine("  --crt-known            CRT checked against the known a(n) (n <= 27): fewer runs, no held-out checks");
     Console.WriteLine("  --ladder [dir]         CRT: later runs start mid-grid from rebuilt exact row vectors (disk files in dir)");
     Console.WriteLine("  --ladder-gb <G>        ladder disk budget in GB (default 90% of free space)");
+    Console.WriteLine("  --ladder-dir2 <dir>    second drive for part of the middle rung (budgets: --ladder-gb G,G2)");
     Console.WriteLine("  --rungs <a,b,..>       ladder rows to use instead of the automatic plan");
     Console.WriteLine("  --ladder-disk <R,W>    ladder disk read,write speed in GB/s (default: measured)");
     Console.WriteLine("  --exact-join           with --ladder --mitm (even n): exact middle rung + one exact join ends the campaign");

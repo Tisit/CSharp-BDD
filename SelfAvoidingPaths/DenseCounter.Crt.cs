@@ -175,31 +175,9 @@ public sealed partial class DenseCounter
         {
             if (lad is not { ExactJoin: true } || !lad.IsReady(lad.MiddleRung)) return null;
             var opts = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Environment.ProcessorCount };
-            var sw = Stopwatch.StartNew();
-            BigInteger a;
-            // In RAM while the exact vector fits comfortably; otherwise class-ordered group files
-            // (SAP_EJ_BUCKETS=1 forces them, SAP_EJ_GROUP_MB sets the group size, default 1024).
-            bool buckets = !lad.ExactInRam(lad.ReadyDigits(lad.MiddleRung), out int limbs, out _);
-            if (buckets)
-            {
-                long needDisk = ExactBucketBytes(lad, lad.MiddleRung);
-                long free = new DriveInfo(lad.Dir).AvailableFreeSpace;
-                if (free < needDisk + (1L << 30))
-                {
-                    log?.Invoke($"exact join: needs ~{needDisk / 1e9:F1} GB free in {lad.Dir}, only {free / 1e9:F1} GB -> continuing with join-only runs");
-                    return null;
-                }
-                long groupMb = long.TryParse(Environment.GetEnvironmentVariable("SAP_EJ_GROUP_MB"), out long gm) && gm > 0 ? gm : 1024;
-                a = dc.ExactJoinBuckets(lad, lad.MiddleRung, Math.Min(groupMb, 8192) << 20, opts, log);
-                log?.Invoke($"exact join (on disk, {limbs} limbs/state): {sw.Elapsed.TotalSeconds:F1}s in total");
-            }
-            else
-                using (var f = lad.LoadExact(lad.MiddleRung, opts))
-                {
-                    double tLoad = sw.Elapsed.TotalSeconds;
-                    a = dc.ExactJoin(f, opts, log);
-                    log?.Invoke($"exact join: middle rung loaded in {tLoad:F2}s ({f.Limbs} limbs/state), joined in {sw.Elapsed.TotalSeconds - tLoad:F2}s");
-                }
+            // SAP_EJ_GROUP_MB: RAM per column group (two are held), default 1024.
+            long groupMb = long.TryParse(Environment.GetEnvironmentVariable("SAP_EJ_GROUP_MB"), out long gm) && gm > 0 ? gm : 1024;
+            BigInteger a = dc.ExactJoin(lad, lad.MiddleRung, Math.Min(groupMb, 8192) << 20, opts, log);
             // Test hook: SAP_EJ_CORRUPT=1 falsifies the join's result.
             if (Environment.GetEnvironmentVariable("SAP_EJ_CORRUPT") == "1") a += 2;
             // A disagreement means a corrupt residue or a wrong exact join. A from-scratch rerun

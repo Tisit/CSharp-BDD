@@ -12,7 +12,8 @@ namespace SelfAvoidingPaths;
 
 /// <summary>Options for the residue ladder (<c>--ladder</c>). Disk speeds in GB/s; null = measure.</summary>
 public sealed record LadderOptions(string Dir, double? BudgetGb = null, int[]? Rungs = null,
-    double? DiskReadGBps = null, double? DiskWriteGBps = null, bool ExactJoin = false);
+    double? DiskReadGBps = null, double? DiskWriteGBps = null, bool ExactJoin = false,
+    string? Dir2 = null, double? BudgetGb2 = null);
 
 /// <summary>
 /// One sweep's view of the residue ladder: where to start (a row boundary whose
@@ -31,6 +32,7 @@ public sealed class LadderRun
     /// that boundary's dump check; the ladder plans from it and may add dump rows.</summary>
     public Action<int, double>? OnRow;
     public readonly HashSet<int> Dumped = [];              // filled in by the engine
+    public int JoinOrderRow = -1;                          // boundary dumped in join order (--exact-join), -1 = none
 }
 
 public sealed partial class DenseCounter
@@ -80,7 +82,6 @@ public sealed partial class DenseCounter
         private const double BuildRowsPerDigit2 = 0.021, BuildRowsPerDigit = 0.32;   // Garner build: a j^2 + b j
         // --exact-join (fitted 2026-12-21: test box n = 16, 18 and dev box n = 20; n >= 22 not measured).
         private const double ExactLoadRows = 0.16;        // rung -> exact values, per digit and limb
-        private const double ExactRegroupFactor = 1.4;    // on-disk mode: the same pass plus routing to group files
         private const double ExactJoinRows = 3.0;         // per (limb x partner addition per state) / (n - 1)
         private const double ExactJoinBase = 0.5;
         private readonly int _n, _bits, _lastBoundary, _runs, _checkRuns;
@@ -129,18 +130,38 @@ public sealed partial class DenseCounter
             _joinRows = mitm ? (n <= 22 ? 0.048 : 0.075) * (n - 2) : 0;
             _order = CrtModuli(bits, plannedRuns + 8);
             _budget = opt.BudgetGb ?? new DriveInfo(_dir).AvailableFreeSpace * 0.9 / 1e9;
-            foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{n}_b{bits}_*.tmp")) File.Delete(f);
-            foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{n}_b{bits}_*.pre")) File.Delete(f);
+            if (opt.Dir2 is not null)
+            {
+                _dir2 = Path.GetFullPath(opt.Dir2);
+                Directory.CreateDirectory(_dir2);
+                _budget2 = opt.BudgetGb2 ?? new DriveInfo(_dir2).AvailableFreeSpace * 0.9 / 1e9;
+                _split = (int)Math.Min(1000, _budget2 / FileGb);
+            }
+            DeleteFiles($"sapladder_{n}_b{bits}_*.tmp");
+            DeleteFiles($"sapladder_{n}_b{bits}_*.pre");
 
             if (File.Exists(PlanPath))
             {
                 // Resume: the files on disk belong to this plan, so keep it.
                 var kv = File.ReadAllLines(PlanPath).Select(l => l.Split('=', 2)).Where(p => p.Length == 2).ToDictionary(p => p[0], p => p[1]);
+                string layout = kv.GetValueOrDefault("exact", "0");
+                if (layout == "1")
+                    throw new InvalidOperationException($"\"{PlanPath}\" and its rungs were written by an older --exact-join; finish that campaign with the old build, or delete sapladder_{n}_b{bits}* there.");
+                if (layout == JoinLayout && !(mitm && n % 2 == 0))
+                    throw new InvalidOperationException("the ladder files belong to a --mitm --exact-join campaign; resume it with the same options.");
+                _split = int.Parse(kv.GetValueOrDefault("split", "0"));
+                if (_split > 0 && _dir2 is null)
+                    throw new InvalidOperationException("part of the middle rung is in a second directory; resume with the same --ladder-dir2.");
+                if (layout == JoinLayout && !ExactJoin)
+                {
+                    ExactJoin = true;   // its middle rung is in join order, useless for anything else
+                    _log?.Invoke("ladder: the resumed plan uses the exact join; continuing with it");
+                }
                 SetPlan(kv["rungs"].Length == 0 ? [] : kv["rungs"].Split(',').Select(int.Parse).ToArray());
                 _tRow = double.Parse(kv["trow"], CultureInfo.InvariantCulture);
                 _rd = double.Parse(kv["read"], CultureInfo.InvariantCulture);
                 _wr = double.Parse(kv["write"], CultureInfo.InvariantCulture);
-                if (ExactJoin && (kv.GetValueOrDefault("exact") == "0" || !_plan!.Contains(_maxRung)))
+                if (ExactJoin && layout != JoinLayout)
                 {
                     ExactJoin = false;
                     _log?.Invoke("ladder: the resumed plan has no exact join; --exact-join ignored");
@@ -170,15 +191,31 @@ public sealed partial class DenseCounter
         public bool IsReady(int k) => _ready.Contains(k);
 
         public long StateCount => _count;
-        public string Dir => _dir;
+        // Value of "exact=" in the plan file: 2 = the middle rung is stored in join order (1 = older layout).
+        private const string JoinLayout = "2";
 
-        /// <summary>Limbs (64-bit) and bytes needed per state for the exact values of ready rung k.</summary>
-        internal int ExactLimbs(int k, out int bytes)
+        // Optional second directory (another drive): the first _split files of the rung at _maxRung go
+        // there. That rung is the largest by far, so nothing else needs to be spread.
+        private readonly string? _dir2;
+        private readonly double _budget2;
+        private readonly int _split;
+
+        private void DeleteFiles(string pattern)
         {
-            var mods = ExactMods(k);
-            long bits = (mods.Aggregate(BigInteger.One, (a, b) => a * b) - 1).GetBitLength();
-            bytes = (int)((bits + 7) / 8);
-            return (int)((bits + 63) / 64);
+            foreach (string d in _dir2 is null ? [_dir] : new[] { _dir, _dir2 })
+                foreach (string f in Directory.EnumerateFiles(d, pattern)) File.Delete(f);
+        }
+
+        /// <summary>Limbs (64-bit) and bits needed per state for the exact values of ready rung k.</summary>
+        internal int ExactLimbs(int k, out int bits)
+        {
+            return LimbsOf(ExactMods(k), out bits);
+        }
+
+        private static int LimbsOf(IEnumerable<BigInteger> mods, out int bits)
+        {
+            bits = (int)(mods.Aggregate(BigInteger.One, (a, b) => a * b) - 1).GetBitLength();
+            return (bits + 63) / 64;
         }
 
         internal int ReadyDigits(int k) => int.Parse(File.ReadAllText(Marker(k, "ready")).Trim()["digits=".Length..]);
@@ -188,25 +225,12 @@ public sealed partial class DenseCounter
             return Enumerable.Range(0, ReadyDigits(k)).Select(i => ModVal(_order[i])).ToArray();
         }
 
-        /// <summary>The ready rung k as an exact vector in RAM (Horner over its mixed-radix digit files).</summary>
-        internal unsafe DenseCounter.ExactVector LoadExact(int k, ParallelOptions opts)
-        {
-            int limbs = ExactLimbs(k, out _);
-            var ev = new DenseCounter.ExactVector(_count, limbs);
-            ExactChunks(k, opts, (start, len, vals) =>
-            {
-                ulong* p = ev.P + start * limbs;
-                for (long i = 0; i < (long)len * limbs; i++) p[i] = vals[i];
-            });
-            return ev;
-        }
-
         /// <summary>
-        /// Stream the ready rung k in code order as exact values: body(start, len, vals) gets
+        /// Stream states [from, to) of the ready rung k, in file order, as exact values (from even): body(start, len, vals) gets
         /// states [start, start+len) with ExactLimbs(k) little-endian limbs each in vals
         /// (thread-local, valid only during the call). Chunks run in parallel.
         /// </summary>
-        internal unsafe void ExactChunks(int k, ParallelOptions opts, Action<long, int, ulong[]> body)
+        internal unsafe void ExactRange(int k, long from, long to, ParallelOptions opts, Action<long, int, ulong[]> body)
         {
             var mods = ExactMods(k);
             int j = mods.Length;
@@ -217,12 +241,12 @@ public sealed partial class DenseCounter
             long overflow = 0;
             try
             {
-                long chunks = (_count + LadderRun.Chunk - 1) / LadderRun.Chunk;
+                long chunks = (to - from + LadderRun.Chunk - 1) / LadderRun.Chunk;
                 Parallel.For(0L, chunks, opts, () => (Enumerable.Range(0, j).Select(_ => new ulong[LadderRun.Chunk]).ToArray(), new ulong[(long)LadderRun.Chunk * limbs]), (c, _, st) =>
                 {
                     var (buf, vals) = st;
-                    long start = c * LadderRun.Chunk;
-                    int len = (int)Math.Min(LadderRun.Chunk, _count - start);
+                    long start = from + c * LadderRun.Chunk;
+                    int len = (int)Math.Min(LadderRun.Chunk, to - start);
                     for (int i = 0; i < j; i++) ReadChunk(handles[i], start, buf[i].AsSpan(0, len));
                     Array.Clear(vals, 0, len * limbs);
                     fixed (ulong* v0 = vals)
@@ -279,7 +303,7 @@ public sealed partial class DenseCounter
             }
             return j + 1;
         }
-        private string ResPath(int k, int idx) => Path.Combine(_dir, $"sapladder_{_n}_b{_bits}_r{k}_i{idx}.res");
+        private string ResPath(int k, int idx) => Path.Combine(k == _maxRung && idx < _split ? _dir2! : _dir, $"sapladder_{_n}_b{_bits}_r{k}_i{idx}.res");
         private string PrePath(int k, int idx) => Path.Combine(_dir, $"sapladder_{_n}_b{_bits}_r{k}_p{idx}.pre");
         private string Marker(int k, string what) => Path.Combine(_dir, $"sapladder_{_n}_b{_bits}_r{k}.{what}");
         private string PlanPath => Path.Combine(_dir, $"sapladder_{_n}_b{_bits}.plan");
@@ -291,7 +315,7 @@ public sealed partial class DenseCounter
         }
 
         private void SavePlan() => File.WriteAllText(PlanPath, string.Create(CultureInfo.InvariantCulture,
-            $"rungs={string.Join(",", _plan!)}\ntrow={_tRow}\nread={_rd}\nwrite={_wr}\nexact={(ExactJoin ? 1 : 0)}\n"));
+            $"rungs={string.Join(",", _plan!)}\ntrow={_tRow}\nread={_rd}\nwrite={_wr}\nexact={(ExactJoin ? JoinLayout : "0")}\nsplit={_split}\n"));
 
         // ---- planning: a time model fed by the measured row time and disk speeds
 
@@ -299,7 +323,12 @@ public sealed partial class DenseCounter
         private void PlanNow(LadderRun lr, int boundary, double rowSeconds, int idx, ulong m)
         {
             _tRow = rowSeconds * RowTimeFactor;
-            (_rd, _wr) = (_opt.DiskReadGBps, _opt.DiskWriteGBps) is (double r0, double w0) ? (r0, w0) : MeasureDisk();
+            (_rd, _wr) = (_opt.DiskReadGBps, _opt.DiskWriteGBps) is (double r0, double w0) ? (r0, w0) : MeasureDisk(_dir);
+            if (_dir2 is not null && _opt.DiskReadGBps is null)
+            {
+                var (r2, w2) = MeasureDisk(_dir2);
+                (_rd, _wr) = (Math.Min(_rd, r2), Math.Min(_wr, w2));   // the slower drive sets the pace
+            }
             // A rung needs a dump from every one of its first req(k) runs: earlier runs
             // must already have dumped it (they have not, before the plan), and this run
             // can still dump only at boundaries it has not passed.
@@ -364,21 +393,12 @@ public sealed partial class DenseCounter
             SetPlan(best);
             SavePlan();
             _log?.Invoke($"ladder: avg row ~{_tRow:F1}s, disk read {_rd:F2} / write {_wr:F2} GB/s, budget {_budget:F0} GB: rungs at row " +
-                $"{string.Join(", ", best)} (residues needed {string.Join(", ", best.Select(k => _req[k]))}), then one exact join " +
-                $"{(ExactInRam(_req[_maxRung] - 1, out _, out _) ? "in RAM" : "on disk")}; predicted {bestT / plain:P0} of plain " +
-                $"({bestT / 3600:F2} h vs {plain / 3600:F2} h), peak disk ~{bestPeak:F1} GB");
+                $"{string.Join(", ", best)} (residues needed {string.Join(", ", best.Select(k => _req[k]))}), then one exact join" +
+                $"; predicted {bestT / plain:P0} of plain " +
+                $"({bestT / 3600:F2} h vs {plain / 3600:F2} h), peak disk ~{bestPeak:F1} GB" +
+                (_split > 0 ? $" + {Math.Min(_split, _req[_maxRung]) * FileGb:F1} GB in {_dir2}" : ""));
             AddDumps(lr, idx, m, boundary);
             return true;
-        }
-
-        /// <summary>Whether the exact middle vector (from <paramref name="digits"/> digits) is held in RAM by the exact join.</summary>
-        internal bool ExactInRam(int digits, out int limbs, out int bytes)
-        {
-            long bits = (_order.Take(digits).Select(ModVal).Aggregate(BigInteger.One, (a, b) => a * b) - 1).GetBitLength();
-            bytes = (int)((bits + 7) / 8);
-            limbs = (int)((bits + 63) / 64);
-            return Environment.GetEnvironmentVariable("SAP_EJ_BUCKETS") != "1"
-                && _count * limbs * 8 <= 0.4 * GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
         }
 
         // Open meanders A005316(k) for odd k <= 23: the partner pairs of class k (--meanders).
@@ -399,15 +419,13 @@ public sealed partial class DenseCounter
             return sum / _count;
         }
 
-        /// <summary>(seconds, extra disk GB) of the exact join off a middle rung of <paramref name="digits"/> digits.</summary>
-        private (double seconds, double diskGb) ExactCost(int digits)
+        /// <summary>Seconds of the exact join off a middle rung of <paramref name="digits"/> digits.</summary>
+        private double ExactCost(int digits)
         {
-            bool ram = ExactInRam(digits, out int limbs, out int bytes);
+            int limbs = LimbsOf(_order.Take(digits).Select(ModVal), out _);
             double read = digits * FileGb / _rd, load = ExactLoadRows * digits * limbs * _tRow;
             double join = (ExactJoinRows * limbs * PartnersPerState() / (_n - 1) + ExactJoinBase) * _tRow;
-            if (ram) return (Math.Max(read, load) + join, 0);
-            double groups = _count * (4.0 + bytes) / 1e9;
-            return (Math.Max(read + groups / _wr, load * ExactRegroupFactor) + Math.Max(join, groups / _rd), groups);
+            return Math.Max(read, load + join);   // groups are read ahead while others are joined
         }
 
         /// <summary>(campaign seconds, peak disk GB) for a fresh campaign with these rungs; exact = it ends
@@ -442,9 +460,9 @@ public sealed partial class DenseCounter
                     if (k > ready)
                     {
                         if (i <= req[k]) t += Math.Max(S / _wr, DumpRows * _tRow);
-                        files += Math.Min(i, req[k]);
+                        files += Math.Min(i, req[k]) - (k == _maxRung ? Math.Min(Math.Min(i, req[k]), _split) : 0);
                     }
-                peak = Math.Max(peak, (files + (ready > 1 ? req[ready] - 1 + 2 : 0)) * S);
+                peak = Math.Max(peak, (files + (ready > 1 ? req[ready] - 1 + 2 - (ready == _maxRung ? Math.Min(req[ready] - 1, _split) : 0) : 0)) * S);
                 foreach (int k in rungs)
                     if (req[k] == i && k > ready)
                     {
@@ -454,8 +472,7 @@ public sealed partial class DenseCounter
                         prefetched = false;
                         if (exact && k == _maxRung)
                         {
-                            var (te, disk) = ExactCost(j);
-                            return (t + te, Math.Max(peak, j * S + disk));
+                            return (t + ExactCost(j), peak);
                         }
                     }
             }
@@ -463,10 +480,10 @@ public sealed partial class DenseCounter
         }
 
         /// <summary>Sequential unbuffered write and read of 512 MB in the ladder directory (GB/s).</summary>
-        private unsafe (double read, double write) MeasureDisk()
+        private unsafe (double read, double write) MeasureDisk(string dir)
         {
             const int Block = 8 << 20, Blocks = 64;
-            string path = Path.Combine(_dir, $"sapladder_{_n}_b{_bits}_disktest.tmp");
+            string path = Path.Combine(dir, $"sapladder_{_n}_b{_bits}_disktest.tmp");
             // FILE_FLAG_NO_BUFFERING (Windows): bypass the cache so the device is measured
             var opts = OperatingSystem.IsWindows() ? FileOptions.WriteThrough | (FileOptions)0x20000000 : FileOptions.WriteThrough;
             byte* buf = (byte*)NativeMemory.AlignedAlloc(Block, 4096);
@@ -497,8 +514,9 @@ public sealed partial class DenseCounter
         public LadderRun? Prepare(ulong m)
         {
             int idx = _order.IndexOf(m);
-            int start = _ready.Count == 0 ? 0 : _ready.Max();
-            var lr = new LadderRun { StartRow = start };
+            // With --exact-join the middle rung is in join order and only the exact join reads it.
+            int start = _ready.Where(k => !ExactJoin || k < _maxRung).DefaultIfEmpty(0).Max();
+            var lr = new LadderRun { StartRow = start, JoinOrderRow = ExactJoin ? _maxRung : -1 };
             lr.Dump = (k, s, v) => WriteChunk(_open[k].h, s, v);
             if (start > 0) lr.Fill = TakePrefetch(start, idx) ?? MakeFill(start, m);
             else StopPrefetch();
@@ -506,7 +524,12 @@ public sealed partial class DenseCounter
             {
                 // Plan from the second row: the first one includes JIT and cache warm-up.
                 int seen = 0;
-                lr.OnRow = (b, secs) => { if (_plan is null && ++seen == 2) PlanNow(lr, b, secs, idx, m); };
+                lr.OnRow = (b, secs) =>
+                {
+                    if (_plan is not null || ++seen != 2) return;
+                    PlanNow(lr, b, secs, idx, m);
+                    lr.JoinOrderRow = ExactJoin ? _maxRung : -1;   // the planner may have dropped the exact join
+                };
             }
             else AddDumps(lr, idx, m, start + 1);
             // the next run's start vector is prepared while this run sweeps
@@ -560,8 +583,8 @@ public sealed partial class DenseCounter
             StopPrefetch();
             foreach (var d in _fillRes) d.Dispose();
             _fillRes.Clear();
-            foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{_n}_b{_bits}_*")) File.Delete(f);
-            foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{_n}_b{_bits}.*")) File.Delete(f);
+            DeleteFiles($"sapladder_{_n}_b{_bits}_*");
+            DeleteFiles($"sapladder_{_n}_b{_bits}.*");
         }
 
         /// <summary>Give up on the exact join: forget the middle rung, so later runs sweep normally.</summary>
@@ -575,8 +598,8 @@ public sealed partial class DenseCounter
 
         private void DeleteRung(int k)
         {
-            foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{_n}_b{_bits}_r{k}_*")) File.Delete(f);
-            foreach (string f in Directory.EnumerateFiles(_dir, $"sapladder_{_n}_b{_bits}_r{k}.*")) File.Delete(f);
+            DeleteFiles($"sapladder_{_n}_b{_bits}_r{k}_*");
+            DeleteFiles($"sapladder_{_n}_b{_bits}_r{k}.*");
             _ready.Remove(k);
         }
 
