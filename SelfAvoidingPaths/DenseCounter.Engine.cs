@@ -183,10 +183,17 @@ public sealed partial class DenseCounter
                     throw new NotSupportedException("SAP_GPU=1: no ladder or research hooks");
                 if (_ckpt is not null) Console.Error.WriteLine("gpu: checkpoints are not written during a GPU sweep");
                 long tg = Stopwatch.GetTimestamp();
-                gpu = new GpuSweep(mc, _o._wc, ma.M);
-                GpuRightTables(gpu);
+                bool fresh0 = _o._gpu is null;
+                if (fresh0)
+                {
+                    _o._gpu = new GpuSweep(mc, _o._wc);
+                    GpuRightTables(_o._gpu);
+                }
+                gpu = _o._gpu!;
+                gpu.Modulus = ma.M;
+                double setup = Stopwatch.GetElapsedTime(tg).TotalSeconds;
                 gpu.Upload((Packed12Store)(object)_value, (Packed12Store)(object)_deferred);
-                Console.Error.WriteLine($"gpu: {gpu.Name}, setup + upload {Stopwatch.GetElapsedTime(tg).TotalSeconds:F2}s");
+                Console.Error.WriteLine($"gpu: {gpu.Name}, {(fresh0 ? $"setup {setup:F2}s" : "reused")}, upload {Stopwatch.GetElapsedTime(tg).TotalSeconds - setup:F2}s");
             }
             long sweepStart = Stopwatch.GetTimestamp();
             for (int i = startRow; i < lastRow; i++)
@@ -227,7 +234,7 @@ public sealed partial class DenseCounter
                 double sw = Stopwatch.GetElapsedTime(sweepStart).TotalSeconds;
                 long tg = Stopwatch.GetTimestamp();
                 gpu.Download((Packed12Store)(object)_value, (Packed12Store)(object)_deferred);
-                gpu.Dispose();
+                gpu.ReportTimes();
                 Console.Error.WriteLine($"gpu: sweep {sw:F2}s, download {Stopwatch.GetElapsedTime(tg).TotalSeconds:F2}s");
             }
             census?.Finish(_o._wc.CodeSize);

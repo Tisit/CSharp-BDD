@@ -51,7 +51,7 @@ public sealed unsafe class GpuSweep : IDisposable
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _val, _def;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _tmp;
     private readonly int _wRm, _wRw;
-    private readonly uint _m;
+    private uint _m;
     private readonly long _nVal, _nDef;
 
     private readonly Action<Index1D, Prm, ArrayView<ushort>, ArrayView<ushort>, ArrayView<ulong>, ArrayView<long>, ArrayView<ulong>, ArrayView<uint>,
@@ -63,9 +63,13 @@ public sealed unsafe class GpuSweep : IDisposable
 
     public string Name => _acc.Name;
 
-    internal GpuSweep(MateCodec mc, MateCodec wc, uint m)
+    // The modulus of the next run (12-bit moduli: 1..4096). One instance serves a whole campaign:
+    // context, kernels, tables and buffers are kept; each run uploads its own start vector.
+    public uint Modulus { get => _m; set => _m = value; }
+
+    internal GpuSweep(MateCodec mc, MateCodec wc)
     {
-        _m = m; _wRm = mc.RightWidth; _wRw = wc.RightWidth;
+        _wRm = mc.RightWidth; _wRw = wc.RightWidth;
         _nVal = mc.CodeSize; _nDef = wc.CodeSize;
         if (_nVal >= 1L << 32) throw new NotSupportedException("GPU sweep: codes exceed 32 bits");
         _ctx = Context.Create(b => b.Cuda().Optimize(OptimizationLevel.O2));
@@ -291,11 +295,17 @@ public sealed unsafe class GpuSweep : IDisposable
 
     public void Synchronize() => _acc.Synchronize();
 
+    // Prints and clears the SAP_GPU_PTIME per-position times of the run just finished.
+    public void ReportTimes()
+    {
+        if (!PTime) return;
+        for (int p = 63; p >= 1; p--)
+            if (_pt[p] > 0) Console.Error.WriteLine($"gpu ptime p={p} {(p < _wRm ? "R" : p > _wRm ? "L" : "G")} {_pt[p]:F3}s");
+        Array.Clear(_pt);
+    }
+
     public void Dispose()
     {
-        if (PTime)
-            for (int p = 63; p >= 1; p--)
-                if (_pt[p] > 0) Console.Error.WriteLine($"gpu ptime p={p} {(p < _wRm ? "R" : p > _wRm ? "L" : "G")} {_pt[p]:F3}s");
         foreach (var h in _hs)
         {
             h.MateL.Dispose(); h.Base.Dispose(); h.Right.Dispose(); h.RightW.Dispose();

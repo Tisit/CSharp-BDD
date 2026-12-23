@@ -1063,3 +1063,7 @@ on random vectors every time, and the brute-force pair counts equal A005316(m).
 - **Limits and next steps.** n=23 (3.9 GB at 12 bits, more at 16) does not fit next to the desktop's
   2.4 GB; n=24 needs an out-of-core scheme. Open: keep the context across a campaign, a table form for
   the straddle and left positions, 12-bit packed storage on the card.
+- **Persistent device state (2026-12-23):** one `GpuSweep` per counter (`DenseCounter._gpu`) serves all runs of a
+  campaign; only the modulus and the start vector change per run. Exact campaigns: n=18 14.0 -> 5.8 s (CPU 8.6 s),
+  n=20 56.1 -> 55.1 s (CPU 82.4 s). At n=20 the campaign is sweep-bound: 45.6 s of sweeps (1.4-1.7 s per run),
+  6.9 s of joins, 1.6 s of transfers, so the saved setup (~0.4 s per run) only shows at small n.

@@ -52,6 +52,7 @@ public sealed partial class DenseCounter
     private RtKinds[][]? _rk;         // per-kind index lists over _rt [p][h]
     private RtEntry[][][]? _re;       // _rt decoded in _rk order (NN, swap, emit) [p][h][k]
     private int[][][]? _rr;           // vectorizable runs of _re's NN and swap entries [p][h] (see BuildRightRuns)
+    private GpuSweep? _gpu;           // SAP_GPU=1: device state kept across the runs of a campaign (GpuSweep.cs)
     private int[][]? _sr;             // vectorizable runs of the straddle '.'-left passes [h] (see BuildStraddleRuns)
 
     // One right-update state in pass order: its index in the block and its two
