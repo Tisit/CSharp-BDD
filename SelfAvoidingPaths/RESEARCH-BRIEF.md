@@ -1024,3 +1024,42 @@ on random vectors every time, and the brute-force pair counts equal A005316(m).
 - **Not done.** Left, straddle and edge (p=1) updates; a whole sweep on the card with a residue check;
   any out-of-core scheme. The right-update positions are block-local per group, so one round trip per
   row could serve all of them; the left positions need their own locality.
+
+
+## GPU sweep (2026-12-23, `GpuSweep.cs`, `SAP_GPU=1`, experimental)
+
+- **What runs where.** With `SAP_GPU=1` (12-bit store only) every vertex update runs on the GPU through
+  ILGPU; the CPU uploads the start vector, gets the arrays back after the sweep (and at row n/2 for odd-n
+  mitm), and does the join and the answer. Counters are 16-bit mod m on the card (n=22: ~2 GB of the
+  ~3.6 GB free), converted from and to the packed 12-bit store in chunks on the card. Checkpoints are
+  not written during a GPU sweep; ladder and research hooks are refused. Codes must fit 32 bits (n <= 23).
+- **Kernels, two phases per position.** Phase 1 = NN and swap states, phase 2 = emitters with 16-bit
+  atomic adds (compare-and-swap on the 32-bit word); this needs no ordering beyond the invariant the CPU
+  passes already rely on.
+  - Right half (p < RightWidth, incl. the row edge p = 1): the CPU engine's transition tables
+    (`GpuRightTables` flattens `_rt`/`_rk`), one thread per (block, entry).
+  - Left half (p > RightWidth): the kind is fixed per block, so per (p, height) the host lists the blocks
+    with NN/swap work and those with emitters; one thread per (state, listed block). Targets come from a
+    port of `UpdateBlockGeneric` (decode, paren scan, rank tables), with a shortcut when the right-half
+    digits are unchanged (code = left lookup + own index).
+  - Straddle (p = RightWidth): the generic port over all states.
+  - `SAP_GPU_GENERIC=1` / `SAP_GPU_NOLISTS=1` fall back to the generic kernel; `SAP_GPU_PTIME=1` times each position.
+- **Verified:** plain runs n = 4..19 mod 4093, mitm n = 18, 19 (odd), adjacent n = 16 (equal to the CPU),
+  mod 4096, mod 3, full sweep n = 14, and exact CRT answers n = 18 and n = 20 (all moduli) match OEIS.
+- **Timing, dev box (i5-9600K 6 cores vs GTX 1660 SUPER), one residue mod 4093, `--mitm`:**
+
+  | n | CPU total | GPU total | GPU sweep (+ setup/upload, download) | join (CPU) |
+  |---|---:|---:|---:|---:|
+  | 20 | 4.09 s | 3.04 s | 1.44 s (+0.72, 0.06) | 0.7 s |
+  | 21 | 12.79 s | 8.62 s | 4.52 s (+0.80, 0.10) | 3.0 s |
+  | 22 | 30.83 s | 20.03 s | 14.46 s (+1.03, 0.23) | 4.0 s |
+
+  - Sweep alone about 1.7x the CPU's. Per position at n=21 (summed over the 10 rows): left 0.19-0.20 s
+    (CPU 0.31-0.35), straddle 0.37 s (CPU 0.45), right 0.18-0.25 s (CPU 0.44-0.63).
+  - Exact n=20 campaign (27 moduli): 56.1 s against 82.4 s. Each run rebuilds the GPU context and
+    kernels (~0.7 s); n=18 is slower on the GPU (14.0 vs 8.6 s) for that reason.
+  - Development path: the all-generic kernel was slower than the CPU (n=21 sweep 11.7 s); right tables
+    brought it to 6.1 s, block lists for the left half to 4.5 s.
+- **Limits and next steps.** n=23 (3.9 GB at 12 bits, more at 16) does not fit next to the desktop's
+  2.4 GB; n=24 needs an out-of-core scheme. Open: keep the context across a campaign, a table form for
+  the straddle and left positions, 12-bit packed storage on the card.

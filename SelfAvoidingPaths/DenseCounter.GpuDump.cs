@@ -60,6 +60,32 @@ public sealed partial class DenseCounter
             Environment.Exit(0);
         }
 
+        // Flatten the right-half transition tables for GpuSweep.SetRightTables.
+        private void GpuRightTables(GpuSweep gpu)
+        {
+            var mc = _o._mc;
+            int wR = mc.RightWidth, numH = mc.MaxSplitHeight + 1;
+            var ent = new int[wR][][]; var bounds = new int[wR][][];
+            for (int p = 1; p < wR; p++)
+            {
+                ent[p] = new int[numH][]; bounds[p] = new int[numH][];
+                for (int h = 0; h < numH; h++)
+                {
+                    ulong[] t = _rt[p][h];
+                    RtKinds rk = _rk[p][h];
+                    var e = ent[p][h] = new int[4 * rk.Idx.Length];
+                    for (int k = 0; k < rk.Idx.Length; k++)
+                    {
+                        int i = rk.Idx[k];
+                        ulong x = t[i];
+                        e[4 * k] = i; e[4 * k + 1] = (int)((x >> 8) & RtMask28); e[4 * k + 2] = (int)(x >> 36); e[4 * k + 3] = (int)(x >> 3) & 31;
+                    }
+                    bounds[p][h] = [rk.NnEnd, rk.SwapEnd, rk.EmitEnd, rk.Idx.Length];
+                }
+            }
+            gpu.SetRightTables(ent, bounds, EscapeBase, l => _o._wc.CodeLRAt(l));
+        }
+
         private void DumpState(string path)
         {
             using var w = new BinaryWriter(new BufferedStream(File.Create(path), 1 << 20));

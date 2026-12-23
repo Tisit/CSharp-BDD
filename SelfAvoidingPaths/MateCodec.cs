@@ -110,6 +110,9 @@ internal sealed class MateCodec
     }
 
     public ref readonly CodeTable Table(long i) => ref _codeTable[i];
+    // Raw rank tables, for the GPU sweep (GpuSweep.cs) to copy to the device.
+    internal long[] CodeLRTable => _codeLR;
+    internal long[] CodeRTable => _codeR;
     /// <summary>Highest split height (right-mate lists exist for 0..MaxSplitHeight).</summary>
     public int MaxSplitHeight => _hC;
     public Mate[] RightBlock(int h) => _rightBlock[h];

@@ -17,5 +17,8 @@
     <Compile Remove="research/**" />
     <None Remove="research/**" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="ILGPU" Version="1.5.3" />
+  </ItemGroup>
 
 </Project>

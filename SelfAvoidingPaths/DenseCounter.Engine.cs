@@ -171,15 +171,38 @@ public sealed partial class DenseCounter
 
             int first = full ? 0 : 1;
             int total = (lastRow - first) * (cols - 1), done = (startRow - first) * (cols - 1);
+
+            // Experimental: SAP_GPU=1 runs the updates on an NVIDIA GPU (GpuSweep.cs); the join and the
+            // answer stay on the CPU, which gets the arrays back after the sweep.
+            GpuSweep? gpu = null;
+            if (UseGpu && startRow < lastRow)
+            {
+                if ((object)_value is not Packed12Store || _a is not Mod12Arith ma)
+                    throw new NotSupportedException("SAP_GPU=1 needs --bits 12");
+                if (_ladder is not null || RowBits || census is not null || pTime is not null)
+                    throw new NotSupportedException("SAP_GPU=1: no ladder or research hooks");
+                if (_ckpt is not null) Console.Error.WriteLine("gpu: checkpoints are not written during a GPU sweep");
+                long tg = Stopwatch.GetTimestamp();
+                gpu = new GpuSweep(mc, _o._wc, ma.M);
+                GpuRightTables(gpu);
+                gpu.Upload((Packed12Store)(object)_value, (Packed12Store)(object)_deferred);
+                Console.Error.WriteLine($"gpu: {gpu.Name}, setup + upload {Stopwatch.GetElapsedTime(tg).TotalSeconds:F2}s");
+            }
+            long sweepStart = Stopwatch.GetTimestamp();
             for (int i = startRow; i < lastRow; i++)
             {
-                if (mitmOdd && i == mid) _mid = CloneValue();
+                if (mitmOdd && i == mid)
+                {
+                    gpu?.Download((Packed12Store)(object)_value, (Packed12Store)(object)_deferred);
+                    _mid = CloneValue();
+                }
                 long rowStart = Stopwatch.GetTimestamp();
                 for (int j = 0; j < cols - 1; j++)
                 {
                     if (GpuDumpDir is not null && i == GpuDumpRow && cols - 1 - j == GpuDumpP) GpuDump(GpuDumpP);
                     long t0 = pTime is null ? 0 : Stopwatch.GetTimestamp();
-                    Update(cols - 1 - j);
+                    if (gpu is not null) gpu.Update(cols - 1 - j);
+                    else Update(cols - 1 - j);
                     if (pTime is not null) pTime[cols - 1 - j] += Stopwatch.GetTimestamp() - t0;
                     census?.Record(this, i, cols - 1 - j);
                     progress?.Invoke(++done, total);
@@ -193,11 +216,20 @@ public sealed partial class DenseCounter
                     DumpRung(_ladder, i + 1);
                     if (LadderTiming) Console.Error.WriteLine($"ladder dump row {i + 1}: {Stopwatch.GetElapsedTime(t0).TotalSeconds:F2}s");
                 }
-                if (!mitmOdd || i + 1 <= mid) SaveCheckpoint(i + 1, lastRow);
+                if (gpu is null && (!mitmOdd || i + 1 <= mid)) SaveCheckpoint(i + 1, lastRow);
                 if (fresh && stopAfter == i + 1)
                     throw new OperationCanceledException($"test stop after row {i + 1}");
             }
 
+            if (gpu is not null)
+            {
+                gpu.Synchronize();
+                double sw = Stopwatch.GetElapsedTime(sweepStart).TotalSeconds;
+                long tg = Stopwatch.GetTimestamp();
+                gpu.Download((Packed12Store)(object)_value, (Packed12Store)(object)_deferred);
+                gpu.Dispose();
+                Console.Error.WriteLine($"gpu: sweep {sw:F2}s, download {Stopwatch.GetElapsedTime(tg).TotalSeconds:F2}s");
+            }
             census?.Finish(_o._wc.CodeSize);
             if (pTime is not null)
                 for (int q = cols - 1; q >= 1; q--)
@@ -280,6 +312,7 @@ public sealed partial class DenseCounter
         // Research hook: SAP_ROWBITS=1 prints, at every row boundary, the bit length
         // of the largest counter and the nonzero fraction (meaningful in exact mode;
         // sizes the residue-ladder rungs). Slow; off when unset.
+        private static readonly bool UseGpu = Environment.GetEnvironmentVariable("SAP_GPU") == "1";
         private static readonly bool RowBits = Environment.GetEnvironmentVariable("SAP_ROWBITS") == "1";
 
         private void ReportRowBits(int boundary)
