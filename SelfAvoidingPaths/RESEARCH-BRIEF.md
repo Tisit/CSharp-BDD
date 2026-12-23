@@ -823,3 +823,70 @@ G = straddle). Temporary hooks used for this were reverted.
 - **Fused passes deserve a re-measure.** E4 (two updates per pass) was rejected before the SIMD path
   existed. On the dev box R + L now sit on a memory floor of ~14 of 19.4 s, which only fewer passes
   over the arrays can lower. Fusing left updates is the simpler case: no escapes between them.
+
+
+## Outside work found 2026-12-23: a(28), a(29), and two codebases
+
+Web search on 2026-12-23. Source reading: `fold.hpp` and `fuse.hpp` in full; the layout, storage,
+start-vector and join parts of `mirror.hpp` (2,113 lines, its GPU kernels skimmed). The rest is from
+READMEs and the preprint, read by a fetch agent.
+
+- **The record moved.** The OEIS b-file now runs to n=29. a(28) is credited to Takumi Fujiishi, and
+  a(29) to Fujiishi and Kohei Hamada. Code and run records:
+  [fukashigi-challenge](https://github.com/ActiveTK/fukashigi-challenge) (CUDA, by ActiveTK with
+  Kicky1618 and Shymohn). a(29) came from 41 primes below 2^16 on 8x B300 and 8x H200 nodes. The first
+  unknown term is n=30. Our `known` table in `Program.cs` still stops at 27.
+- **Morisaki, [arXiv:2612.31268](https://arxiv.org/abs/2612.31268)** (v1 2026-12-16, not peer reviewed;
+  Rust code in [saw-grid-counts](https://github.com/k1832/saw-grid-counts)). It reproduces a(26) and
+  a(27) out of core (a(27): ten 61-bit passes of ~83 h on a 16-core, 128 GB server, 68.6 TB written per
+  pass).
+  - Disk schedule: each row is split at a column j into two phases. Phase A works on windows of suffix
+    keys, phase B on prefix buckets, and two files alternate (read one, write the other), with no
+    redistribution.
+  - One a(25) pass on a 20-thread, 64 GB desktop: 6.28 h, 313 GB of files, 7.8 TB written. Their disk
+    mode runs at 0.86e9 transitions/s against ~1.2e9 in RAM.
+  - This is a measured version of the windowed out-of-core sweep in "Beyond one machine's RAM" above,
+    and the best evidence so far that n=25 on 16 GB is a software problem. At 12-bit our files would be
+    ~1.5/8 of theirs (~60 GB).
+  - Integrity layer: redundant moduli that locate one wrong residue, chained hashes, 1/64 random
+    re-execution. We already have single-fault repair.
+- **Join in a hyperbolic basis (`fuse.hpp`, `fold.hpp`): new to us.** For each odd occupancy subset U
+  (m crossing edges, D = one-defect link patterns), `glue` gathers the top vector x and the reversed
+  bottom vector y. It applies the same staged sparse transform to both (`fz::transform`, (m-1)/2 stages
+  of `Trip{src,dst,coef}`, two positions per stage) and finishes with `metric_dot`: a permutation
+  (`mperm`) plus a per-entry scale (`mscale`).
+  - The stages come from `build_branches`, null spaces solved mod p (`solve_null`). The metric is
+    diagonal except for hyperbolic pairs (P, V): the code checks mPP = 0, mPV != 0 and shifts V by a
+    multiple of P until mVV = 0. That is how it gets around loop weight 0, where the brief recorded
+    "Diagonalising J: singular at loop weight 0". It pairs the isotropic vectors instead of normalising
+    them.
+  - Needs inverses of 2, M0[j] and MU[j] mod p (the program exits if one is zero). So it works for
+    residue joins, not for the multi-limb exact join over Z. An exact join could instead run as one
+    such join per small prime over the exact f.
+  - Cost is D x (m-1)/2 x (entries per stage) per subset, against our open-meander partner lists
+    (~5e11 MACs at n=24). Not measured. **Next:** count `Trip` entries per stage for m = 13..23 (a short
+    Python port of `get_prog`) and compare with the partner counts P per class. The residue join is ~12%
+    of a `--mitm` run at n=24.
+- **Mirror sectors with two-ended rows (`mirror.hpp`): what the 2026-11-15 note said was missing.**
+  - Rows are processed from both ends inward. `make_geo` pairs positions j and nb-1-j, and c counts the
+    columns done from each end.
+  - Three stores: T_M (main, all W positions), T_BL (W-2 positions: one end in flight, the right-end
+    family read through reflection) and T_BB (W-4: both ends in flight). That is the deferred trick at
+    both ends at once.
+  - The start vector is symmetrised: `start_elem` stores f(code) + f(mirror(code)), or the difference
+    when `neg` is set. Only canonical orientations are kept (`orient_pk`, `locate`). The other
+    orientation is read through a permutation (`pi`) with an optional sign flip (`neg`).
+  - With the 180-degree argument, a = f+^T J R f+ + f-^T J R f-: the cross terms cancel because J is
+    invariant under reflecting both halves. Our derivation; the code's sector bookkeeping was not traced
+    to the final sum.
+  - So each sector sweep stores about half of main + one-end + both-ends arrays, and the two sectors
+    together do about one sweep's work. **RAM per run roughly halves at the same total work.** n=24
+    12-bit: ~6 GB instead of 11.9 GB. n=25: ~17-18 GB instead of 33.7 GB (close to, not under, 16 GB).
+  - Uses for us: two residue lanes per sweep at n=24 on 16 GB (the multi-residue idea that was
+    RAM-capped), or n=25 on 32 GB.
+  - Unverified: the exact sizes of T_BL/T_BB relative to our deferred array (1.36 S), and whether
+    two-ended updates cost more per state than ours.
+- **Also seen:** `deep.cuh` builds the vector at some depth with dense integer GEMMs (64x64 tiles,
+  cuBLAS or tensor cores): GPU-specific. `row6.cuh` is a row engine limited to frontier height 6
+  (not six fused updates). Counters are uint16 mod primes below 2^16, with several primes as lanes
+  (`core.hpp`).
