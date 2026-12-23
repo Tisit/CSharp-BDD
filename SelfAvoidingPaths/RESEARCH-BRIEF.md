@@ -890,3 +890,48 @@ READMEs and the preprint, read by a fetch agent.
   cuBLAS or tensor cores): GPU-specific. `row6.cuh` is a row engine limited to frontier height 6
   (not six fused updates). Counters are uint16 mod primes below 2^16, with several primes as lanes
   (`core.hpp`).
+
+
+## Hyperbolic-basis join: stage counts (2026-12-23, `research/hyperbolic_join/hjoin.py`)
+
+A Python port of `fuse.hpp` (`get_prog`, `transform`, `metric_dot`, mod 65521).
+`python hjoin.py verify 13` checks it against a brute-force one-defect join for m = 1..13: it matches
+on random vectors every time, and the brute-force pair counts equal A005316(m).
+`python hjoin.py count 23` gives the stage-table entries.
+
+| m | D | stage entries (all stages) | transform x2 + dot | pairs A005316(m) | pairs / staged |
+|---:|---:|---:|---:|---:|---:|
+| 11 | 132 | 986 | 2,104 | 1,828 | 0.87 |
+| 13 | 429 | 4,065 | 8,559 | 13,820 | 1.6 |
+| 17 | 4,862 | 67,742 | 140,346 | 933,458 | 6.7 |
+| 19 | 16,796 | 275,050 | 566,896 | 8,152,860 | 14 |
+| 21 | 58,786 | 1,114,396 | 2,287,578 | 73,424,650 | 32 |
+| 23 | 208,012 | 4,508,142 | 9,224,296 | 678,390,116 | 74 |
+
+- **Stage tables are small.** Each stage has about 1-2.5 D entries. So a class costs O(D m) instead of
+  A005316(m) (~3.5^m against D ~ 2^m). Tables for m = 23 build in 17 s in Python.
+- **Weighted by pattern counts C(n,k)/2** (the P/reverse(P) halving applies to both methods):
+
+  | n | pair MACs | staged ops | ratio | per-class min (hybrid) |
+  |---:|---:|---:|---:|---:|
+  | 20 | 2.19e9 | 9.11e8 | 2.4x | 2.5x |
+  | 22 | 3.30e10 | 8.28e9 | 4.0x | 4.1x |
+  | 24 | 5.09e11 | 7.51e10 | 6.8x | 6.8x |
+
+  The 5.09e11 pair total matches the earlier ~5e11 estimate for n=24. Pairs stay cheaper only for
+  k <= 11. Most of the pair cost sits in middle-to-high classes (k=19 is 34% at n=24), where the
+  staged transform wins by 14-74x.
+- **What it would buy.**
+  - Residue join (`--mitm`): ~1.65 rows of a ~13-row run at n=24 (~12%). At equal cost per op it would
+    drop to ~0.25 rows, about 10% of the campaign. Our join kernel is AVX2 over packed column batches.
+    The transform can be batched the same way (fukashigi's `glue_pack` lays out nc patterns as columns),
+    so the 6.8x need not be lost to scalar scatter.
+  - Exact join: run one staged join per CRT prime over the exact middle vector, reducing each entry mod
+    p while streaming. That is ~36 x ~26 ops per state at n=24, against ~A005316/D x limbs (~13k at
+    k=23) for the pair kernel.
+  - Not measured in C#.
+- **Constraints.** The construction needs p prime (inverses of 2, M0[j], MU[j]; `solve_null` pivots).
+  Our 12-bit moduli are only pairwise coprime, so check which are prime, or pick primes. Values of
+  M0/MU mod p were nonzero for every j built here (mod 65521).
+- **Next step if pursued:** port the transform into `DenseCounter.Mitm.cs` for classes k >= 13 behind a
+  switch. Gate on residue equality with the pair join at n = 14..20, then time the n=22 join.
