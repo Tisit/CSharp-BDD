@@ -971,5 +971,24 @@ on random vectors every time, and the brute-force pair counts equal A005316(m).
   678 M partner pairs), and k=19/21 have 21,252 and 1,012 columns, against 770 and 11 at n=22. Not
   measured: `SAP_MITM_JOIN_ONLY=1 --mitm --mod 4093 --bits 12 24` with and without the switch allocates
   the full n=24 arrays (~11.9 GB).
+- **Test box (N100), n=22 join-only, one residue mod 4093, two runs each:** whole join 16.4 / 16.7 s with
+  pairs, 11.6 / 12.1 s staged. Without the pair-list builds (cached in a campaign), classes k >= 17 cost
+  ~2.8 s with pairs and ~3.2 s staged, so n=22 campaigns gain nothing there either.
+- **Test box, n=24 join-only (`SAP_MITM_JOIN_ONLY=1 --mitm --mod 4093 --bits 12 24`, freshly rebooted
+  box, peak 8.9 GB):** the whole join took 177.6 s with pairs and 106.8 s staged (0.60x). Both runs give
+  the same (join-only) residue.
+
+  | n=24 class | pairs | staged |
+  |---|---:|---:|
+  | k=17, 173,052 cols | 31.8 s | 25.5 s |
+  | k=19, 21,252 cols | 26.0 s | 15.4 s |
+  | k=21, 1,012 cols | 13.2 s (list build 4.7 s) | 3.7 s |
+  | k=23, 12 cols | 46.0 s (lists regenerated per run) | 1.6 s |
+
+  - In a campaign (pair lists for k <= 21 cached, staged tables rebuilt per modulus, ~2 s) that is
+    ~170 s against ~107 s: about 64 s saved per prime-modulus run.
+  - Against a ~1,200 s half sweep that is ~4.5% of a run, or ~3% of a campaign (28 of 40 moduli are
+    prime): ~25 min of the 13.3 h n=24 campaign.
+  - What remains of the join is gathering values for k = 11..17 (~85 s), which is now the larger part.
 - **Not done.** Composite moduli (they could go through CRT over their prime factors where each factor
   works), caching the p-independent part of the tables across a campaign, and the exact join.
