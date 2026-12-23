@@ -1067,3 +1067,11 @@ on random vectors every time, and the brute-force pair counts equal A005316(m).
   campaign; only the modulus and the start vector change per run. Exact campaigns: n=18 14.0 -> 5.8 s (CPU 8.6 s),
   n=20 56.1 -> 55.1 s (CPU 82.4 s). At n=20 the campaign is sweep-bound: 45.6 s of sweeps (1.4-1.7 s per run),
   6.9 s of joins, 1.6 s of transfers, so the saved setup (~0.4 s per run) only shows at small n.
+- **Packed 12-bit storage on the card (2026-12-23, `SAP_GPU_PACK=1`): correct, 4x slower, kept off.** Five 12-bit
+  fields per 64-bit word (12.8 bits per counter; the CPU's 3-bytes-per-pair layout lets fields straddle words,
+  which concurrent writers cannot handle). Every store becomes a 64-bit compare-and-swap, and neighbouring
+  threads write neighbouring fields of the same word, so they retry against each other. Verified n = 5..19,
+  m = 4096, generic fallback, exact n=18 and n=20. Times: n=21 sweep 19.5 s (16-bit 4.6 s), n=22 58.8 s (14.9 s),
+  exact n=20 186.5 s (56.9 s); per position at n=21 every kind got 3.5-5x slower. Memory n=22: 1.58 GB instead
+  of 1.97 GB; n=23 would still need ~4.5 GB, more than the ~3.6 GB free, so the saving buys no new size.
+  The 16-bit path is unchanged by the refactor (n=21 sweep 4.63 s, exact n=20 56.9 s, within noise).

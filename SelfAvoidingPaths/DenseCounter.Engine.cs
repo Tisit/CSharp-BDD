@@ -193,7 +193,7 @@ public sealed partial class DenseCounter
                 gpu.Modulus = ma.M;
                 double setup = Stopwatch.GetElapsedTime(tg).TotalSeconds;
                 gpu.Upload((Packed12Store)(object)_value, (Packed12Store)(object)_deferred);
-                Console.Error.WriteLine($"gpu: {gpu.Name}, {(fresh0 ? $"setup {setup:F2}s" : "reused")}, upload {Stopwatch.GetElapsedTime(tg).TotalSeconds - setup:F2}s");
+                Console.Error.WriteLine($"gpu: {gpu.Name}, {gpu.Layout}, {(fresh0 ? $"setup {setup:F2}s" : "reused")}, upload {Stopwatch.GetElapsedTime(tg).TotalSeconds - setup:F2}s");
             }
             long sweepStart = Stopwatch.GetTimestamp();
             for (int i = startRow; i < lastRow; i++)
