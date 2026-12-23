@@ -994,3 +994,33 @@ on random vectors every time, and the brute-force pair counts equal A005316(m).
   works), caching the p-independent part of the tables across a campaign, and the exact join.
 - **Default since 2026-12-23:** on for n >= 24 (`MitmStagedAutoN`), off below; `SAP_MITM_HJOIN=1`/`0`
   overrides. The automatic switch at n=24 itself was not rerun after the change (same code path as =1).
+
+
+## GPU probe: one right-update position on the GTX 1660 SUPER (2026-12-23, `research/gpu_probe`)
+
+- **Setup.** ILGPU 1.5.3 (generates PTX itself; only the installed NVIDIA driver is needed, no CUDA
+  toolkit). Research hook `SAP_GPU_DUMP=<dir> SAP_GPU_DUMP_ROW=r SAP_GPU_DUMP_P=p` (DenseCounter.GpuDump.cs)
+  dumps one real right-update position: tables, block list with escape bases, state before and after,
+  and the CPU time of that update. `gpu_probe <dir>` replays it on the GPU and compares.
+- **Kernels.** Two per height class: phase 1 runs all NN/swap entries of every block (no conflicts: NN
+  targets and swap partners are no-op states, deferred slots are distinct), phase 2 all emits and
+  escapes with atomic adds (their targets are deferred slots phase 1 has already consumed, also across
+  blocks for escapes). One thread per (block, entry), entry index fastest. Counters stored as uint32
+  (4 bytes, for the atomics), reduced lazily mod m.
+- **Result, n=21 row 9 (258 M states, nearly all nonzero), mod 4093:** exact match with the CPU (0
+  mismatches in value and deferred arrays) at p=6 and p=9.
+
+  | position | CPU, 6 cores, 12-bit AVX2 | GPU kernels |
+  |---|---:|---:|
+  | p=6 | 52.1 ms | 20.6 ms (2.5x) |
+  | p=9 | 48.8 ms | 17.4 ms (2.8x) |
+
+  - Copy bandwidth on the card measured 222-237 GB/s. At ~2-3 GB of traffic per position the kernels
+    are within about 2x of that bound; 16-bit storage (CAS-based atomics) would cut the traffic.
+  - Upload of the 1.4 GB state takes ~0.13 s (~10.7 GB/s from pageable memory).
+- **Memory limits the reach.** 2.4 GB of the 6 GB card is taken by the desktop; free ~3.6 GB. At 12 bits
+  n=21 is 0.49 GB, n=22 1.38 GB, n=23 3.90 GB, n=24 11.9 GB. So n <= 22 fits on the card today, n=23 only
+  with the display moved to the iGPU (packed 12-bit kernels), n=24 only out of core over PCIe 3 x16.
+- **Not done.** Left, straddle and edge (p=1) updates; a whole sweep on the card with a residue check;
+  any out-of-core scheme. The right-update positions are block-local per group, so one round trip per
+  row could serve all of them; the left positions need their own locality.

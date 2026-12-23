@@ -177,6 +177,7 @@ public sealed partial class DenseCounter
                 long rowStart = Stopwatch.GetTimestamp();
                 for (int j = 0; j < cols - 1; j++)
                 {
+                    if (GpuDumpDir is not null && i == GpuDumpRow && cols - 1 - j == GpuDumpP) GpuDump(GpuDumpP);
                     long t0 = pTime is null ? 0 : Stopwatch.GetTimestamp();
                     Update(cols - 1 - j);
                     if (pTime is not null) pTime[cols - 1 - j] += Stopwatch.GetTimestamp() - t0;
