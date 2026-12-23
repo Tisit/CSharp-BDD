@@ -275,6 +275,12 @@ reference code [GGCount](https://github.com/kunisura/GGCount)):
   with two vectors: sweep m rows, keep a copy, sweep one more row, and join the two
   (one extra main array of RAM, no `--ladder`). Measured at 12-bit on the desktop:
   n=21 one residue 22.4 → 16.1 s, n=19 `--crt` campaign 57.2 → 36.2 s (1.58×).
+- **Staged join (n >= 24, prime moduli).** Classes with 17 or more crossing edges are joined through a
+  staged sparse transform and a permuted diagonal dot product ([StagedJoin.cs](StagedJoin.cs), ported from
+  [fukashigi-challenge](https://github.com/ActiveTK/fukashigi-challenge)) instead of open-meander pair sums.
+  n=24 join on the N100: 178 s with pair lists, 107 s staged. Off below n=24, where a campaign's cached
+  pair lists are as fast. `SAP_MITM_HJOIN=1` / `0` forces it on / off; `check` compares it with the pair
+  join class by class. Composite moduli keep the pair join.
 - **Adjacent corners (`--mitm --adjacent`, OEIS A271507).** The same middle vector
   joined with itself (vertical flip, no column reversal) counts NW-to-SW paths.
   Matches A271507 for n = 2–14 and gives n = 15–22, each verified with held-out moduli

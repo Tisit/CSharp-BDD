@@ -992,3 +992,5 @@ on random vectors every time, and the brute-force pair counts equal A005316(m).
   - What remains of the join is gathering values for k = 11..17 (~85 s), which is now the larger part.
 - **Not done.** Composite moduli (they could go through CRT over their prime factors where each factor
   works), caching the p-independent part of the tables across a campaign, and the exact join.
+- **Default since 2026-12-23:** on for n >= 24 (`MitmStagedAutoN`), off below; `SAP_MITM_HJOIN=1`/`0`
+  overrides. The automatic switch at n=24 itself was not rerun after the change (same code path as =1).

@@ -61,7 +61,10 @@ public sealed partial class DenseCounter
     private static readonly bool MitmForceFly = Environment.GetEnvironmentVariable("SAP_MITM_FLY") == "1";
     private const int MitmListMaxK = 21;
     // Staged (hyperbolic-basis) join for classes k >= MitmStagedMinK, prime moduli only (StagedJoin.cs).
-    // SAP_MITM_HJOIN=1 enables it, =check also runs the pair join per class and stops on a mismatch.
+    // On by default for n >= MitmStagedAutoN: below that a campaign's cached pair lists are as fast
+    // (n=20/22), at n=24 the join drops from 178 to 107 s on the test box. SAP_MITM_HJOIN=1 forces it
+    // on, =0 off, =check also runs the pair join per class and stops on a mismatch.
+    private const int MitmStagedAutoN = 24;
     private static readonly string? MitmStagedMode = Environment.GetEnvironmentVariable("SAP_MITM_HJOIN");
     private static readonly int MitmStagedMinK =
         int.TryParse(Environment.GetEnvironmentVariable("SAP_MITM_HJOIN_MINK"), out int hk) ? hk : 17;
@@ -173,7 +176,7 @@ public sealed partial class DenseCounter
 
             var sw = Stopwatch.StartNew();
             ulong total = 0;
-            bool stagedOn = MitmStagedMode is "1" or "check";
+            bool stagedOn = MitmStagedMode is "1" or "check" || (MitmStagedMode is null or "" && n >= MitmStagedAutoN);
             bool stagedCheck = MitmStagedMode == "check";
             bool stagedOk = stagedOn && !wrap64 && StagedJoin.IsOddPrime(m);
             for (int k = 1; k <= n; k += 2)
