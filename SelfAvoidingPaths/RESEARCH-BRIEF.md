@@ -788,3 +788,38 @@ were fitted at n=22 on the test box. It does rank the two n=20 rung choices corr
 **Not measured at n >= 22.** Model only, n=24 on the test box with rungs 4,7,12: 7.8 h against
 13.35 h for plain mitm (0.58x), 339 GB of disk, more than either machine has free. An automatic plan
 cannot use rung 2, because it is made at the second measured row; pass `--rungs` for that.
+
+
+## Sweep scaling and right-update batching (2026-12-23, measurements only, nothing built)
+
+Dev box, one 12-bit sweep, mod 4093, `SAP_PTIME` summed per update kind (R = right, L = left,
+G = straddle). Temporary hooks used for this were reverted.
+
+| n=21 | 1 core | 3 cores | 6 cores |
+|---|---:|---:|---:|
+| R | 50.8 s | 18.6 s | 11.1 s (4.6x) |
+| L | 17.7 s | 7.4 s | 5.7 s (3.1x) |
+| sweep | 76.3 s | 29.3 s | 19.1 s (4.0x) |
+
+- **The vectorized 12-bit sweep is partly bandwidth-limited on the 6-core dev box.** Left updates
+  barely gain past 3 cores. n=19 shows the same (8.43 / 3.44 / 2.43 s). The N100 still scales 3.7x on
+  4 cores (compute-bound). The September "instruction-bound" verdict predates the 12-bit SIMD path.
+- **Batching census (right updates).** Every block of one (group, height) runs the same entry list
+  `_re[p][h]`, so blocks could be laid side by side in vector lanes and the whole list run 16-wide.
+  Share of right-update states in full batches: n=19 57% (16 lanes) / 78% (8), n=21 67% / 85%,
+  n=24 82% / 92.5%. Entry mix at n=24: contiguous runs (already vectorized, only at large p) 26%,
+  scalar NN/swap 29%, emits 36%, escapes 9% (escapes write other blocks: stay scalar).
+- **Ceiling probe** (entry loops skipped, wrong residues, timing only), n=21 R:
+
+  | | 1 core | 6 cores |
+  |---|---:|---:|
+  | as is | 50.3 s | 12.2 s |
+  | no entry loops | 22.6 s | 7.4 s |
+  | no entry loops, no escapes | 19.4 s | 7.5 s |
+
+  The entry loops are 38% of a single-core sweep, but only 4.7 of 19.4 s at 6 cores, where the rest
+  of R is memory traffic from unpack/pack. So lane batching caps at ~1.3x of a sweep: realistic
+  ~1.15-1.2x on the dev box, ~1.3x on the compute-bound N100 (if batched loops cost ~1/3 of scalar).
+- **Fused passes deserve a re-measure.** E4 (two updates per pass) was rejected before the SIMD path
+  existed. On the dev box R + L now sit on a memory floor of ~14 of 19.4 s, which only fewer passes
+  over the arrays can lower. Fusing left updates is the simpler case: no escapes between them.
