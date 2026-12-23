@@ -60,6 +60,11 @@ public sealed partial class DenseCounter
     // Test hook: SAP_MITM_FLY=1 regenerates partner lists for every class (normally only k > MitmListMaxK).
     private static readonly bool MitmForceFly = Environment.GetEnvironmentVariable("SAP_MITM_FLY") == "1";
     private const int MitmListMaxK = 21;
+    // Staged (hyperbolic-basis) join for classes k >= MitmStagedMinK, prime moduli only (StagedJoin.cs).
+    // SAP_MITM_HJOIN=1 enables it, =check also runs the pair join per class and stops on a mismatch.
+    private static readonly string? MitmStagedMode = Environment.GetEnvironmentVariable("SAP_MITM_HJOIN");
+    private static readonly int MitmStagedMinK =
+        int.TryParse(Environment.GetEnvironmentVariable("SAP_MITM_HJOIN_MINK"), out int hk) ? hk : 17;
     // Target size of one gathered column batch (H; G is the same size): ~L2/L3 resident.
     private static readonly long MitmBatchBytes =
         (long.TryParse(Environment.GetEnvironmentVariable("SAP_MITM_BATCH_KB"), out long kb) ? kb : 2048) * 1024;
@@ -168,21 +173,43 @@ public sealed partial class DenseCounter
 
             var sw = Stopwatch.StartNew();
             ulong total = 0;
+            bool stagedOn = MitmStagedMode is "1" or "check";
+            bool stagedCheck = MitmStagedMode == "check";
+            bool stagedOk = stagedOn && !wrap64 && StagedJoin.IsOddPrime(m);
             for (int k = 1; k <= n; k += 2)
             {
                 long t0 = sw.ElapsedTicks;
+                if (stagedOk && k >= MitmStagedMinK)
+                {
+                    StagedJoin? sj = StagedJoin.Build(k, (uint)m);
+                    if (sj is not null)
+                    {
+                        var (scls, spats, _) = _o.MitmClass(k, true, _opts, kk => Patterns(n, kk, halved), out _);
+                        double buildSec = (sw.ElapsedTicks - t0) * 1.0 / Stopwatch.Frequency;
+                        var st = StagedClass(scls, sj, new JoinSource(hStore, adjacent ? MitmSourceAdjacent(scls) : scls.Mini, !adjacent));
+                        long t1 = sw.ElapsedTicks;
+                        (ulong sk, double sGather) = fast ? JoinClassStaged<ushort>(scls, spats, st, m) : JoinClassStaged<ulong>(scls, spats, st, m);
+                        if (stagedCheck)
+                        {
+                            var (ccls, cpats, clists) = _o.MitmClass(k, k > MitmListMaxK, _opts, kk => Patterns(n, kk, halved), out _);
+                            var csrc = new JoinSource(hStore, adjacent ? MitmSourceAdjacent(ccls) : ccls.Mini, !adjacent);
+                            ulong ck = (fast ? JoinClass<ushort>(ccls, cpats, clists, m, wrap64, csrc) : JoinClass<ulong>(ccls, cpats, clists, m, wrap64, csrc)).sum;
+                            if (ck != sk) throw new InvalidOperationException($"staged join mismatch: k={k} mod {m}: staged {sk}, pairs {ck}");
+                        }
+                        total = AddMod(total, sk, m, wrap64);
+                        if (MitmTiming)
+                            Console.Error.WriteLine($"mitm k={k,2}: patterns {scls.Count,7:N0} x {spats.Length,9:N0} cols, staged ({sj.Stages} stages, " +
+                                $"{sj.Trips:N0} trips, build {buildSec:F2}s), gather {sGather:F2}s, total {(sw.ElapsedTicks - t0) * 1.0 / Stopwatch.Frequency:F2}s" +
+                                (stagedCheck ? " [checked]" : ""));
+                        continue;
+                    }
+                }
                 bool fly = MitmForceFly || k > MitmListMaxK;
                 var (cls, pats, lists) = _o.MitmClass(k, fly, _opts, kk => Patterns(n, kk, halved), out bool cached);
                 long tList = sw.ElapsedTicks;
                 // Adjacent corners: the partner lists hold r with J(s, rot(r)), so the bottom
                 // pattern itself is rot(r), placed on P (not on reverse(P)).
-                ulong[] hMini = cls.Mini;
-                if (adjacent)
-                {
-                    hMini = new ulong[cls.Count];
-                    for (int r = 0; r < cls.Count; r++) hMini[r] = cls.Mini[cls.Rank[RotBits(cls.Bits[r], k)]];
-                }
-                var src = new JoinSource(hStore, hMini, !adjacent);
+                var src = new JoinSource(hStore, adjacent ? MitmSourceAdjacent(cls) : cls.Mini, !adjacent);
                 (ulong tk, double gatherSec) = fast ? JoinClass<ushort>(cls, pats, lists, m, wrap64, src)
                                                     : JoinClass<ulong>(cls, pats, lists, m, wrap64, src);
                 total = AddMod(total, tk, m, wrap64);
@@ -197,6 +224,75 @@ public sealed partial class DenseCounter
 
         /// <summary>Where the join's H side comes from: its store, the pattern placed per partner index, and the column mask.</summary>
         private readonly record struct JoinSource(TStore HStore, ulong[] HMini, bool HReverse);
+
+        /// <summary>Adjacent corners: the partner lists hold r with J(s, rot(r)), so the bottom pattern itself is rot(r), placed on P (not on reverse(P)).</summary>
+        private static ulong[] MitmSourceAdjacent(MeanderClass cls)
+        {
+            var h = new ulong[cls.Count];
+            for (int r = 0; r < cls.Count; r++) h[r] = cls.Mini[cls.Rank[RotBits(cls.Bits[r], cls.K)]];
+            return h;
+        }
+
+        // ---- staged join (StagedJoin.cs): T_j = sum_{s,r} G[s][j] H[r][j] J(s, rot(r)) = B(x_j, y_j)
+        // with x[word(s)] = G[s][j] and y[word(rot(r))] = H[r][j], word = the pattern with bit i set
+        // where position i holds ')' or the free end (MeanderClass.Bits marks '(').
+
+        private sealed record StagedData(StagedJoin J, int[] RowG, int[] RowH, JoinSource Src);
+
+        private static StagedData StagedClass(MeanderClass cls, StagedJoin sj, JoinSource src)
+        {
+            int k = cls.K, mask = (1 << k) - 1;
+            var rowG = new int[cls.Count];
+            var rowH = new int[cls.Count];
+            for (int s = 0; s < cls.Count; s++)
+            {
+                rowG[s] = StagedJoin.RankWord(k, ~cls.Bits[s] & mask);
+                rowH[s] = StagedJoin.RankWord(k, ~RotBits(cls.Bits[s], k) & mask);
+            }
+            return new StagedData(sj, rowG, rowH, src);
+        }
+
+        private sealed class StagedWorker<TE>(int rows, int d) where TE : unmanaged
+        {
+            public readonly TE[] G = new TE[16L * rows], H = new TE[16L * rows];
+            public readonly ulong[] Mp = new ulong[16], Mr = new ulong[16];
+            public readonly StagedJoin.Scratch S = new(d);
+            public ulong Sum;
+            public long GatherTicks;
+        }
+
+        /// <summary>One class through the staged join: every worker gathers 16 occupancy columns at a time.</summary>
+        private (ulong sum, double gatherSec) JoinClassStaged<TE>(MeanderClass cls, int[] pats, StagedData st, ulong m) where TE : unmanaged
+        {
+            int rows = cls.Count, batches = (pats.Length + 15) / 16;
+            ulong total = 0;
+            long gatherTicks = 0;
+            object gate = new();
+            Parallel.For(0, batches, _opts, () => new StagedWorker<TE>(rows, st.J.D), (b, _, w) =>
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                int valid = SetMasks(pats, b * 16, w.Mp, w.Mr, st.Src.HReverse);
+                GatherRows(cls, st.Src, 0, rows, 16, valid, w.Mp, w.Mr, w.G, w.H);
+                uint[] x = w.S.X, y = w.S.Y;
+                for (int s = 0; s < rows; s++)
+                {
+                    long gs = 16L * s, xg = 16L * st.RowG[s], yh = 16L * st.RowH[s];
+                    for (int c = 0; c < 16; c++)
+                    {
+                        x[xg + c] = U32(w.G[gs + c]);
+                        y[yh + c] = U32(w.H[gs + c]);
+                    }
+                }
+                w.GatherTicks += Stopwatch.GetTimestamp() - t0;
+                w.Sum = (w.Sum + st.J.Eval16(w.S)) % m;
+                return w;
+            }, w => { lock (gate) { total = (total + w.Sum) % m; gatherTicks += w.GatherTicks; } });
+            return (total, gatherTicks * 1.0 / Stopwatch.Frequency / Math.Max(1, Math.Min(_opts.MaxDegreeOfParallelism, batches)));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint U32<TE>(TE v) where TE : unmanaged
+            => typeof(TE) == typeof(ushort) ? (ushort)(object)v : (uint)(ulong)(object)v;
 
         /// <summary>The pattern rot(b): positions reversed, parens swapped, the free end kept.</summary>
         private static int RotBits(int b, int k)

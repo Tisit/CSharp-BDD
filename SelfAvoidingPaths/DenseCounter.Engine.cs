@@ -164,6 +164,11 @@ public sealed partial class DenseCounter
             // Research hook: SAP_PTIME=1 prints wall time per update position p.
             long[]? pTime = Environment.GetEnvironmentVariable("SAP_PTIME") == "1" ? new long[cols] : null;
 
+            // Timing hook: SAP_MITM_JOIN_ONLY=1 skips the sweep and joins the start vector, to time the
+            // join at sizes whose sweep is long (the join's cost does not depend on the values; the
+            // residue is wrong).
+            if (mitm && Environment.GetEnvironmentVariable("SAP_MITM_JOIN_ONLY") == "1") startRow = lastRow;
+
             int first = full ? 0 : 1;
             int total = (lastRow - first) * (cols - 1), done = (startRow - first) * (cols - 1);
             for (int i = startRow; i < lastRow; i++)
